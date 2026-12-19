@@ -43,7 +43,7 @@ enum NotchWindowMetrics {
     }
 
     private static func expandedRowsHeight(for state: NotchState) -> CGFloat {
-        let sessions = Array(state.sessions.prefix(visibleSessionLimit))
+        let sessions = state.listSessions.prefix(visibleSessionLimit)
         guard !sessions.isEmpty else { return expandedEmptyListHeight }
         let rowsHeight = sessions.reduce(CGFloat(0)) { partial, session in
             partial + (session.latestMessage == nil ? expandedRowHeightWithoutMessage : expandedRowHeightWithMessage)
@@ -142,7 +142,7 @@ private final class NotchHostingView<Content: View>: NSHostingView<Content> {
 }
 
 // 创建并定位桌面顶部中间的透明无边框刘海窗口。
-final class NotchWindowController: NSWindowController, NSWindowDelegate {
+final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     private let viewModel: NotchViewModel
     private let hotKeySettings: HotKeySettings
     private let onSelectSession: (CodexSession) -> Void
@@ -250,9 +250,14 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
 
     // 外部轮询刷新只替换展示状态，不改变当前展开/收起状态。
     func update(state: NotchState) {
+        let selectedID = viewModel.isExpanded ? viewModel.selectedSession?.id : nil
         viewModel.state = state
         keyboardDetailWindowController?.update(state: state)
-        normalizeSelectedSessionIndex()
+        if let selectedID, let index = viewModel.visibleSessions.firstIndex(where: { $0.id == selectedID }) {
+            viewModel.selectedSessionIndex = index
+        } else {
+            normalizeSelectedSessionIndex()
+        }
         // 展开时会话数量会影响面板高度，数据刷新后同步调整窗口 frame。
         if viewModel.isExpanded {
             positionWindow(isExpanded: true, anchorFrame: activeEntryAnchorFrame)
@@ -496,9 +501,9 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
         activeEntryAnchorFrame = anchorFrame
         centersExpandedPanel = centersInScreen
         viewModel.expandedScale = expandedScale
-        normalizeSelectedSessionIndex()
         NSApp.activate(ignoringOtherApps: true)
         viewModel.isPresentedFromCapsule = presentsFloatingDashboard || !keepsCollapsedEntryVisible
+        normalizeSelectedSessionIndex()
         // 宠物重新打开原详细面板时也复用原窗口，避免与快捷键详细窗口同时显示。
         if !isKeyboardDetail && viewModel.isPresentedFromCapsule && !floatingDashboardSettings.isCompact {
             keyboardDetailWindowController?.dismissDashboard()
@@ -574,7 +579,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
 
     // 仅宠物点击需要等待 mouseUp；点击任务跳走时即使鼠标仍在面板内也应正常失焦收起。
     private func isMouseInsideEntry() -> Bool {
-        guard let externalEntryWindow else {
+        guard let externalEntryWindow, externalEntryWindow.isVisible else {
             return false
         }
         return externalEntryWindow.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
@@ -587,6 +592,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
             let anchorFrame = keepsCollapsedEntryVisible ? window?.frame : activeEntryAnchorFrame
             activeEntryAnchorFrame = anchorFrame
             viewModel.isPresentedFromCapsule = !keepsCollapsedEntryVisible
+            normalizeSelectedSessionIndex()
             setFloatingDashboardResizable(viewModel.isPresentedFromCapsule)
             preservesFloatingDashboardPosition = false
             positionWindow(isExpanded: true, anchorFrame: anchorFrame)
@@ -647,6 +653,14 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
         menu.addItem(quitItem)
         return menu
     }()
+
+    // 宠物已关闭时，设置窗口是重新开启宠物的入口。
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(handleToggleMode) {
+            return CapsuleSettings.shared.isPetVisible
+        }
+        return true
+    }
 
     @objc private func handleToggleMode() {
         onToggleMode()
@@ -807,7 +821,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
 
     // 选中行只在当前布局可访问的会话内移动，避免键盘进入隐藏数据。
     private func moveSelectedSession(by delta: Int) {
-        let count = visibleSessionCount
+        let count = viewModel.visibleSessions.count
         guard count > 0 else {
             viewModel.selectedSessionIndex = 0
             return
@@ -817,24 +831,20 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate {
 
     // 回车进入当前选中会话，行为和点击会话标题保持一致。
     private func openSelectedSession() {
-        guard viewModel.state.sessions.indices.contains(viewModel.selectedSessionIndex) else { return }
-        onSelectSession(viewModel.state.sessions[viewModel.selectedSessionIndex])
+        guard let session = viewModel.selectedSession else {
+            return
+        }
+        onSelectSession(session)
     }
 
     // 会话刷新后夹紧选中下标，避免列表变短后回车访问越界。
     private func normalizeSelectedSessionIndex() {
-        let count = visibleSessionCount
+        let count = viewModel.visibleSessions.count
         guard count > 0 else {
             viewModel.selectedSessionIndex = 0
             return
         }
         viewModel.selectedSessionIndex = min(max(viewModel.selectedSessionIndex, 0), count - 1)
-    }
-
-    private var visibleSessionCount: Int {
-        // 小窗可滚动查看全部 15 条，键盘选择不能停在原有的八条上限。
-        let limit = viewModel.isPresentedFromCapsule && floatingDashboardSettings.isCompact ? 15 : NotchWindowMetrics.visibleSessionLimit
-        return min(viewModel.state.sessions.count, limit)
     }
 
     // AppKit 键盘事件的固定 keyCode，集中放置避免散落魔法数字。

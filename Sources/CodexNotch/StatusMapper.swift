@@ -15,7 +15,12 @@ enum StatusMapper {
     static func status(for session: CodexSession) -> SessionStatus { switch session.lifecycle { case .completed: return session.isCompleted ? .green : .yellow; case .failed, .waitingInput: return .red; case .unknown, .running, .stopped: return .yellow } }
 
     // 状态映射保留主侧线程关联及当前轮次数据，供视图、跳转和通知使用。
-    private static func mappedSession(_ session: CodexSession, now: Date) -> CodexSession { CodexSession(id: session.id, name: session.name, threadKind: session.threadKind, attachedMainThreadID: session.attachedMainThreadID, title: session.title, cwd: session.cwd, createdAt: session.createdAt, updatedAt: session.updatedAt, lastEvent: session.lastEvent, errorHint: session.errorHint, latestMessage: session.latestMessage, completionEventAt: session.completionEventAt, lifecycle: session.lifecycle, lastActivityAt: session.lastActivityAt, status: status(for: session), attention: attention(for: session, now: now)) }
+    private static func mappedSession(_ session: CodexSession, now: Date) -> CodexSession {
+        var mapped = session
+        mapped.status = status(for: session)
+        mapped.attention = attention(for: session, now: now)
+        return mapped
+    }
 
     // 只有运行中的任务才检查十分钟停滞；未知、完成和停止不会触发误提醒。
     private static func attention(for session: CodexSession, now: Date) -> SessionAttention? { if session.lifecycle == .waitingInput { return .waitingInput }; guard session.lifecycle == .running, let lastActivityAt = session.lastActivityAt, now.timeIntervalSince(lastActivityAt) >= 10 * 60 else { return nil }; return .stalled }

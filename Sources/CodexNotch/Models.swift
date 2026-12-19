@@ -40,7 +40,14 @@ enum SessionAttention: String, Equatable {
     }
 }
 
-// 承载单个 Codex 会话的轻量展示模型。
+// Orca 原生聊天和终端分别保留精确定位所需的会话 ID 和 pane。
+enum OrcaSessionTarget: Equatable {
+    case application
+    case chat(sessionID: String, worktreeID: String)
+    case terminal(sessionID: String, worktreeID: String, paneKey: String)
+}
+
+// 承载单个任务的轻量展示模型，Codex 的事件和 Orca 的跳转信息各自来自原始数据源。
 struct CodexSession: Identifiable, Equatable {
     let id: String
     // Codex 任务列表生成的短标题；旧数据库可能没有该字段。
@@ -63,14 +70,50 @@ struct CodexSession: Identifiable, Equatable {
     // 保存当前轮次的可信状态及事件活动时间，避免日志空窗或元数据更新改写完成判定。
     let lifecycle: SessionLifecycle
     let lastActivityAt: Date?
-    let status: SessionStatus
-    let attention: SessionAttention?
+    var status: SessionStatus
+    var attention: SessionAttention?
+    var turnID: String? = nil
+    var orcaTurnIDs: Set<String> = []
+    var linkedCodexThreadID: String? = nil
+    var orcaTarget: OrcaSessionTarget? = nil
+
+    // Orca 执行时也会写入 Codex 日志。只有确认是另一轮且时间更晚，才切换标题、来源和跳转。
+    func hasNewerCodexState(than orca: CodexSession) -> Bool {
+        guard let turnID, !orca.orcaTurnIDs.isEmpty, !orca.orcaTurnIDs.contains(turnID),
+              lifecycle != .unknown, let eventAt = lifecycle == .completed ? completionEventAt : lastActivityAt else {
+            return false
+        }
+        return eventAt > orca.updatedAt
+    }
 
     // 所有完成计数、未读状态和弹窗统一要求明确的完成事件及时间。
     var isCompleted: Bool { lifecycle == .completed && completionEventAt != nil }
 
+    // Orca 的 done 可用于显示完成状态，但不提供 Codex 的完成事件时间。
+    var isListCompleted: Bool { isCompleted || (orcaTarget != nil && lifecycle == .completed) }
+
+    var sourceLabel: String { orcaTarget == nil ? "Codex" : "Orca" }
+
     // 未知和已停止使用独立文案，避免黄色统一显示运行中、绿色统一显示完成。
-    var statusLabel: String { if let attention { return attention.shortLabel }; switch lifecycle { case .unknown: return "状态未知"; case .running: return "运行中"; case .waitingInput: return "等待输入"; case .completed: return isCompleted ? "已完成" : "状态未知"; case .stopped: return "已停止"; case .failed: return "失败" } }
+    var statusLabel: String {
+        if let attention {
+            return attention.shortLabel
+        }
+        switch lifecycle {
+        case .unknown:
+            return "状态未知"
+        case .running:
+            return "运行中"
+        case .waitingInput:
+            return "等待输入"
+        case .completed:
+            return isListCompleted ? "已完成" : "状态未知"
+        case .stopped:
+            return "已停止"
+        case .failed:
+            return "失败"
+        }
+    }
 
     // 主标题优先对齐 Codex 的 name，缺失时回退原始 title 和工作目录。
     var displayTitle: String {
@@ -88,11 +131,17 @@ struct CodexSession: Identifiable, Equatable {
 
     // 将完整工作目录压缩成最后一级目录名，便于 notch 小空间展示。
     var cwdHint: String {
-        URL(fileURLWithPath: cwd).lastPathComponent.isEmpty ? cwd : URL(fileURLWithPath: cwd).lastPathComponent
+        if orcaTarget != nil {
+            return cwd
+        }
+        return URL(fileURLWithPath: cwd).lastPathComponent.isEmpty ? cwd : URL(fileURLWithPath: cwd).lastPathComponent
     }
 
     // 提供最近活动的中文相对时间文案，避免 UI 直接格式化 Date。
     var activityText: String {
+        if orcaTarget != nil && updatedAt.timeIntervalSince1970 == 0 {
+            return "时间未知"
+        }
         let seconds = max(0, Int(Date().timeIntervalSince(updatedAt)))
         if seconds < 60 { return "刚刚" }
         let minutes = seconds / 60
@@ -141,12 +190,62 @@ struct TodayTokenUsage: Equatable {
     }
 }
 
+struct OrcaReadConfirmation: Equatable {
+    let completedAt: Date
+    let readAt: Date
+}
+
+struct OrcaTaskSnapshot: Equatable {
+    var sessions: [CodexSession] = []
+    var readCodexThreads: [String: OrcaReadConfirmation] = [:]
+}
+
 // 汇总 notch 当前需要展示的会话列表和整体状态。
 struct NotchState: Equatable {
+    static let floatingSessionLimit = 15
+
     let sessions: [CodexSession]
     let aggregateStatus: SessionStatus
     let lastUpdatedAt: Date
     let todayTokenUsage: TodayTokenUsage
     // 保留 reader 的首条错误，供收起态和展开态提示。
     let errorMessage: String?
+    var orcaTasks = OrcaTaskSnapshot()
+
+    // 按确切来源和线程 ID 去重，避免标题或工作目录相同的独立任务被合并。
+    var listSessions: [CodexSession] {
+        // Orca 快照按更新时间降序排列。同一线程只保留最新关联，缺少关联时保留 Codex。
+        var merged: [CodexSession] = []
+        var linkedThreads = Set<String>()
+        for orca in orcaTasks.sessions {
+            guard let threadID = orca.linkedCodexThreadID else {
+                merged.append(orca)
+                continue
+            }
+            guard linkedThreads.insert(threadID).inserted else {
+                continue
+            }
+            if let codex = sessions.first(where: { $0.id.lowercased() == threadID }), codex.hasNewerCodexState(than: orca) {
+                merged.append(codex)
+            } else {
+                merged.append(orca)
+            }
+        }
+        // 恢复聊天后线程 ID 可能改变。已包含在 Orca 聊天中的旧轮次不再单列为 Codex。
+        merged.append(contentsOf: sessions.filter { session in
+            if linkedThreads.contains(session.id.lowercased()) {
+                return false
+            }
+            guard let turnID = session.turnID else {
+                return true
+            }
+            return !orcaTasks.sessions.contains { $0.orcaTurnIDs.contains(turnID) }
+        })
+        return merged.sorted { lhs, rhs in
+            if lhs.updatedAt == rhs.updatedAt {
+                return lhs.id > rhs.id
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
 }

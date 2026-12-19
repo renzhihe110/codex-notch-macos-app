@@ -43,6 +43,7 @@ struct SettingsView: View {
     @State private var originalCapsuleSize: CapsuleSize?
     @State private var originalParticleEffect: RunningParticleEffect?
     @State private var originalPetOptionID: String?
+    @State private var originalPetVisibility: Bool?
     @State private var originalDismissDelaySeconds: Int?
 
     var body: some View {
@@ -237,9 +238,20 @@ struct SettingsView: View {
         }
     }
 
-    // 宠物分区保留选择、扫描统计和无效包原因展示。
+    // 宠物分区包含桌面显示开关、宠物选择和扫描结果。
     private var petSection: some View {
         settingsSection(icon: "pawprint", title: "宠物", spacing: 13, verticalPadding: 12) {
+            Toggle("显示桌面宠物", isOn: Binding(
+                get: { capsuleSettings.isPetVisible },
+                set: { capsuleSettings.setPetVisible($0) }
+            ))
+            .toggleStyle(.switch)
+            .tint(SettingsPalette.accent)
+            if !capsuleSettings.isPetVisible {
+                Text("按 \(settings.hotKey.displayText) 打开面板，或重新打开应用进入设置")
+                    .font(fontSettings.font(size: 11))
+                    .foregroundStyle(SettingsPalette.secondaryText)
+            }
             HStack(spacing: 14) {
                 Text("当前宠物")
                 Spacer(minLength: 12)
@@ -430,6 +442,7 @@ struct SettingsView: View {
         originalCapsuleSize = capsuleSettings.size
         originalParticleEffect = particleEffectSettings.effect
         originalPetOptionID = petCatalog.selectedOptionID
+        originalPetVisibility = capsuleSettings.isPetVisible
         originalDismissDelaySeconds = completionPopupSettings.dismissDelaySeconds
     }
 
@@ -449,6 +462,9 @@ struct SettingsView: View {
         if let originalCapsuleSize { capsuleSettings.select(size: originalCapsuleSize) }
         if let originalParticleEffect { particleEffectSettings.select(effect: originalParticleEffect) }
         if let originalPetOptionID { petCatalog.select(optionID: originalPetOptionID) }
+        if let originalPetVisibility {
+            capsuleSettings.setPetVisible(originalPetVisibility)
+        }
         if let originalDismissDelaySeconds { completionPopupSettings.updateDismissDelaySeconds(originalDismissDelaySeconds) }
         closeWindow()
     }
@@ -462,6 +478,7 @@ struct SettingsView: View {
         capsuleSettings.select(size: .regular)
         particleEffectSettings.resetToDefault()
         petCatalog.select(optionID: CodexPetTheme.suitSwimming.selectionID)
+        capsuleSettings.setPetVisible(true)
         completionPopupSettings.updateDismissDelaySeconds(3)
     }
 

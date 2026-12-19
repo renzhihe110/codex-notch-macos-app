@@ -33,17 +33,20 @@ enum CapsuleSize: String, CaseIterable, Identifiable {
     }
 }
 
-// 负责悬浮球入口尺寸的 UserDefaults 持久化，并通知浮窗控制器即时更新。
+// 持久化悬浮入口的尺寸和宠物显示设置。
 final class CapsuleSettings: ObservableObject {
     static let shared = CapsuleSettings()
     static let changedNotification = Notification.Name("CodexNotchCapsuleSettingsChanged")
     private static let sizeDefaultsKey = "CodexNotch.capsule.size"
+    private static let petVisibilityDefaultsKey = "CodexNotch.capsule.petVisible"
 
     @Published private(set) var size: CapsuleSize
+    @Published private(set) var isPetVisible: Bool
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.size = Self.loadSize(from: defaults)
+        self.isPetVisible = defaults.object(forKey: Self.petVisibilityDefaultsKey) as? Bool ?? true
     }
 
     private let defaults: UserDefaults
@@ -54,6 +57,15 @@ final class CapsuleSettings: ObservableObject {
         size = updatedSize
         defaults.set(updatedSize.rawValue, forKey: Self.sizeDefaultsKey)
         NotificationCenter.default.post(name: Self.changedNotification, object: self)
+    }
+
+    // 与尺寸设置一样，切换时立即保存并发布变化。
+    func setPetVisible(_ isVisible: Bool) {
+        guard isPetVisible != isVisible else {
+            return
+        }
+        isPetVisible = isVisible
+        defaults.set(isVisible, forKey: Self.petVisibilityDefaultsKey)
     }
 
     private static func loadSize(from defaults: UserDefaults) -> CapsuleSize {

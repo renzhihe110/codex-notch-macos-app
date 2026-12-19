@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // 提供 SwiftUI 应用入口，实际窗口由 AppKit delegate 创建。
@@ -29,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Token reader 只在自己的串行队列访问，不与状态读取共享可变缓存。
     private let tokenReader = CodexStoreReader()
     private let tokenRefreshQueue = DispatchQueue(label: "local.codex.notch.tokens", qos: .utility)
+    private let orcaRefreshQueue = DispatchQueue(label: "local.codex.notch.orca", qos: .utility)
+    private let codexUnreadSynchronizer = CodexUnreadSynchronizer()
     private let jumpRouter = JumpRouter()
     // 防止连续点击在 Codex 激活期间重复发送快捷键。
     private var isClearingUnread = false
@@ -43,16 +46,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notchWindowController: NotchWindowController?
     private var xcodeDashboardWindowController: XcodeDashboardWindowController?
     private var statusBarItemController: StatusBarItemController?
+    private var petVisibilityObserver: AnyCancellable?
     private lazy var completionPopupController = CompletionPopupController(settings: completionPopupSettings, onOpenSession: { [weak self] session in
-        self?.jump(to: session)
+        self?.jump(to: session, fromCompletionPopup: true)
     })
     private lazy var settingsWindowController = SettingsWindowController(settings: hotKeySettings, capsuleSettings: capsuleSettings, completionPopupSettings: completionPopupSettings, petCatalog: petCatalog)
     private var refreshTimer: Timer?
     private var isRefreshInFlight = false
     // 忙碌期间最多合并一次状态刷新；统计结果和窗口组合仅在主线程更新。
     private var needsStatusRefresh = false
-    private var tokenRefreshTimer: Timer?
+    private var backgroundRefreshTimer: Timer?
     private var isTokenRefreshInFlight = false
+    private var isOrcaRefreshInFlight = false
+    private var orcaTasks = OrcaTaskSnapshot()
     private var latestSnapshot: CodexStoreSnapshot?
     private var todayTokenUsage = TodayTokenUsage.empty(dayStart: Calendar.current.startOfDay(for: Date()))
     private var hasLoadedInitialSnapshot = false
@@ -96,25 +102,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarItemController = statusController
         // 排除宠物自身点击的外部收起事件，确保第二次单击可以稳定关闭 Dashboard。
         notchWindowController?.setExternalEntryWindow(statusController.entryWindow)
+        displayMode = capsuleSettings.isPetVisible ? .capsule : .hidden
         applyDisplayMode()
+        // 设置开关控制桌面入口，快捷键仍由面板控制器处理。
+        petVisibilityObserver = capsuleSettings.$isPetVisible.dropFirst().sink { [weak self] isVisible in
+            self?.switchDisplayMode(to: isVisible ? .capsule : .hidden)
+        }
         refreshStatus()
-        // 公共 RunLoop 模式保持交互期间的刷新，状态每秒、统计每五秒分别触发。
+        // 状态每秒刷新，Token 和 Orca 列表每五秒在各自队列刷新。
         refreshTokenUsage()
+        refreshOrcaTasks()
         let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshStatus() }
         refreshTimer = statusTimer
         RunLoop.main.add(statusTimer, forMode: .common)
-        let tokenTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.refreshTokenUsage() }
-        tokenRefreshTimer = tokenTimer
-        RunLoop.main.add(tokenTimer, forMode: .common)
+        let backgroundTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refreshTokenUsage()
+            self?.refreshOrcaTasks()
+        }
+        backgroundRefreshTimer = backgroundTimer
+        RunLoop.main.add(backgroundTimer, forMode: .common)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
-        tokenRefreshTimer?.invalidate()
+        backgroundRefreshTimer?.invalidate()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    // 隐藏桌面入口后，从 Finder 再次打开正在运行的应用可进入设置。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard displayMode == .hidden else {
+            return true
+        }
+        openSettings()
+        return false
     }
 
     // 状态读取忙碌时只记一次待刷新，完成后立即补读；整个过程不等待 Token 统计。
@@ -123,8 +147,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Token 使用独立队列和低频刷新，完成后只更新展示，不重复触发任务提醒。
     private func refreshTokenUsage() { guard !isTokenRefreshInFlight else { return }; isTokenRefreshInFlight = true; tokenRefreshQueue.async { [weak self] in guard let self else { return }; let usage = self.tokenReader.loadTodayTokenUsage(); DispatchQueue.main.async { [weak self] in guard let self else { return }; self.isTokenRefreshInFlight = false; if usage.dayStart == Calendar.current.startOfDay(for: Date()) { self.todayTokenUsage = usage }; if let snapshot = self.latestSnapshot { _ = self.publish(snapshot: snapshot) } } } }
 
+    // Orca 列表与已读同步使用独立队列，避免影响 Codex 状态和提醒。
+    private func refreshOrcaTasks() {
+        guard !isOrcaRefreshInFlight else {
+            return
+        }
+        isOrcaRefreshInFlight = true
+        orcaRefreshQueue.async { [weak self] in
+            let tasks = OrcaStoreReader.loadSnapshot()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.isOrcaRefreshInFlight = false
+                guard self.orcaTasks != tasks else {
+                    return
+                }
+                self.orcaTasks = tasks
+                if let snapshot = self.latestSnapshot {
+                    let state = StatusMapper.map(snapshot: snapshot, todayTokenUsage: self.todayTokenUsage)
+                    self.updateTaskList(state: state)
+                }
+            }
+            self?.codexUnreadSynchronizer.synchronize(tasks.readCodexThreads)
+        }
+    }
+
     // 主线程组合最近的状态和统计快照，跨日先清空昨日 Token，避免短暂展示旧日期用量。
-    private func publish(snapshot: CodexStoreSnapshot) -> NotchState { let dayStart = Calendar.current.startOfDay(for: Date()); if todayTokenUsage.dayStart != dayStart { todayTokenUsage = .empty(dayStart: dayStart) }; let state = StatusMapper.map(snapshot: snapshot, todayTokenUsage: todayTokenUsage); notchWindowController?.update(state: state); statusBarItemController?.update(state: state); return state }
+    private func publish(snapshot: CodexStoreSnapshot) -> NotchState {
+        let dayStart = Calendar.current.startOfDay(for: Date())
+        if todayTokenUsage.dayStart != dayStart {
+            todayTokenUsage = .empty(dayStart: dayStart)
+        }
+        let state = StatusMapper.map(snapshot: snapshot, todayTokenUsage: todayTokenUsage)
+        updateTaskList(state: state)
+        statusBarItemController?.update(state: state)
+        return state
+    }
+
+    private func updateTaskList(state: NotchState) {
+        var panelState = state
+        panelState.orcaTasks = orcaTasks
+        notchWindowController?.update(state: panelState)
+    }
 
     // 标题预览只刷新可见内容，完整状态到达前不发送通知或完成事件。
     private func applyTitlePreview(snapshot: CodexStoreSnapshot) {
@@ -147,8 +212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 入口模式只影响桌面入口形态，不触碰会话状态、热键和通知刷新。
     private func switchDisplayMode(to mode: EntryDisplayMode) {
         guard displayMode != mode else { return }
+        let previousMode = displayMode
         displayMode = mode
-        applyDisplayMode()
+        applyDisplayMode(previousMode: previousMode)
     }
 
     // 两个入口都通过同一切换动作互相跳转，悬浮 Dashboard 的右键菜单也能正确返回刘海模式。
@@ -158,18 +224,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switchDisplayMode(to: .capsule)
         case .capsule:
             switchDisplayMode(to: .notchCentered)
+        case .hidden:
+            return
         }
     }
 
-    // 两种入口互斥显示；胶囊每次切换进入都回到默认位置。
-    private func applyDisplayMode() {
+    // 悬浮与隐藏模式共用无刘海入口的面板，二者互切时保留已打开的面板。
+    private func applyDisplayMode(previousMode: EntryDisplayMode? = nil) {
         switch displayMode {
         case .notchCentered:
             statusBarItemController?.hideEntry()
             notchWindowController?.showCollapsed()
-        case .capsule:
-            notchWindowController?.hideEntry()
-            statusBarItemController?.showEntry(resetPosition: true)
+        case .capsule, .hidden:
+            if previousMode == nil || previousMode == .notchCentered {
+                notchWindowController?.hideEntry()
+            }
+            if displayMode == .capsule {
+                statusBarItemController?.showEntry(resetPosition: true)
+            } else {
+                statusBarItemController?.hideEntry()
+            }
         }
     }
 
@@ -205,9 +279,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // 将会话点击交给跳转路由，并把失败原因反馈到展开面板顶部。
-    private func jump(to session: CodexSession) {
+    private func jump(to session: CodexSession, fromCompletionPopup: Bool = false) {
         notchWindowController?.clearJumpError()
-        jumpRouter.jump(to: session) { [weak self] result in
+        jumpRouter.jump(to: session, fromCompletionPopup: fromCompletionPopup) { [weak self] result in
             DispatchQueue.main.async {
                 switch result {
                 case .success:
@@ -221,10 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 }
 
-// 运行期入口展示模式不持久化，启动始终直接显示当前已保存的悬浮宠物。
+// 右键菜单切换只影响当前运行，启动入口由宠物显示设置决定。
 private enum EntryDisplayMode {
     case notchCentered
     case capsule
+    case hidden
 }
 
 // 持有独立设置窗口，确保无 Dock 和菜单栏入口的 accessory app 也能从右键菜单打开设置。

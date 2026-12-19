@@ -8,8 +8,24 @@ struct CodexStoreSnapshot: Equatable {
     let loadedAt: Date
 }
 
+struct CodexUnreadReceipt {
+    let threadID: String
+    let revision: String
+}
+
 // 当前轮次仅由明确事件推进；条目完成和统计记录不覆盖任务生命周期。
-private struct SessionEventSummary { var lifecycle: SessionLifecycle = .unknown; var turnID: String?; var waitingCallID: String?; var lastEvent: String?; var errorHint: String?; var latestMessage: String?; var completionEventAt: Date?; var lastActivityAt: Date?; var hasLifecycleEvent = false }
+private struct SessionEventSummary {
+    var lifecycle: SessionLifecycle = .unknown
+    var turnID: String?
+    var waitingCallID: String?
+    var lastEvent: String?
+    var errorHint: String?
+    var latestMessage: String?
+    var completionEventAt: Date?
+    var completionReportedAt: Date?
+    var lastActivityAt: Date?
+    var hasLifecycleEvent = false
+}
 
 // 状态日志保存完整行游标，文件替换、截短或原位改写时重新恢复状态。
 private struct SessionRolloutCursor { let url: URL; let fileNumber: UInt64?; var consumedByteCount: UInt64 = 0; var pendingLineData = Data(); var discardingPartialLine = false; var summary = SessionEventSummary(); var lastKnownFileSize: UInt64 = 0; var modificationDate: Date? }
@@ -123,6 +139,57 @@ final class CodexStoreReader {
         return snapshot
     }
 
+    // 只同步 Orca 已经展示过的轮次，后续发布的 Codex 回复会保留自己的未读回执。
+    func unreadReceipts(for completions: [String: Date]) -> (databaseDirectory: URL, receipts: [CodexUnreadReceipt])? {
+        guard !completions.isEmpty, let databaseURL = sqliteDatabaseURLs().first,
+              let encodedIDs = try? JSONEncoder().encode(Array(completions.keys)),
+              let threadIDs = String(data: encodedIDs, encoding: .utf8) else {
+            return nil
+        }
+        sessionRolloutCursors = sessionRolloutCursors.filter { completions[$0.key] != nil }
+
+        var database: OpaquePointer?
+        let opened = sqlite3_open_v2(databaseURL.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+        defer { sqlite3_close(database) }
+        guard opened == SQLITE_OK else {
+            return nil
+        }
+        let query = """
+            SELECT receipt.thread_id, receipt.revision, receipt.last_published_turn, thread.rollout_path
+            FROM thread_read_receipts AS receipt JOIN threads AS thread ON thread.id = receipt.thread_id
+            WHERE receipt.thread_id IN (SELECT value FROM json_each(?1))
+              AND receipt.first_unread_turn IS NOT NULL AND thread.archived = 0
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK, let statement else {
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(statement, 1, threadIDs, -1, transient) == SQLITE_OK else {
+            return nil
+        }
+
+        var receipts: [CodexUnreadReceipt] = []
+        var stepResult = sqlite3_step(statement)
+        while stepResult == SQLITE_ROW {
+            if let threadID = sqliteText(statement, index: 0), let revision = sqliteText(statement, index: 1),
+               let publishedTurn = sqliteText(statement, index: 2), let orcaCompletedAt = completions[threadID] {
+                var errors: [String] = []
+                let turn = sessionTailSummary(threadID: threadID, rolloutPath: sqliteText(statement, index: 3), errors: &errors)
+                if errors.isEmpty, turn.lifecycle == .completed, turn.turnID == publishedTurn, let completedAt = turn.completionEventAt,
+                   max(completedAt, turn.completionReportedAt ?? completedAt) <= orcaCompletedAt {
+                    receipts.append(CodexUnreadReceipt(threadID: threadID, revision: revision))
+                }
+            }
+            stepResult = sqlite3_step(statement)
+        }
+        guard stepResult == SQLITE_DONE, !receipts.isEmpty else {
+            return nil
+        }
+        return (databaseURL.deletingLastPathComponent(), receipts)
+    }
+
     // 从当前可用的 Codex SQLite 状态库读取，优先选择 threads 数据最新的库。
     private func loadSQLiteSessionsFromAvailableDatabase(errors: inout [String], includeDetails: Bool = true) -> [CodexSession] {
         let databaseURLs = sqliteDatabaseURLs()
@@ -147,7 +214,7 @@ final class CodexStoreReader {
     }
 
     // 自动发现 Codex 可能迁移出来的 state_*.sqlite，避免路径变化后再次写死修复。
-    private func sqliteDatabaseURLs() -> [URL] {
+    func sqliteDatabaseURLs() -> [URL] {
         discoverSQLiteDatabaseCandidates().sorted { lhs, rhs in
             if lhs.latestThreadDate != rhs.latestThreadDate { return lhs.latestThreadDate > rhs.latestThreadDate }
             return lhs.fileFreshness > rhs.fileFreshness
@@ -293,7 +360,25 @@ final class CodexStoreReader {
                 } else {
                     threadKind = nil
                 }
-                sessions.append(CodexSession(id: id, name: cleanedName.isEmpty ? nil : cleanedName, threadKind: threadKind, attachedMainThreadID: sqliteText(statement, index: 8), title: title, cwd: cwd, createdAt: createdAt, updatedAt: updatedAt, lastEvent: summary.lastEvent, errorHint: summary.errorHint, latestMessage: summary.latestMessage, completionEventAt: summary.completionEventAt, lifecycle: summary.lifecycle, lastActivityAt: summary.lastActivityAt, status: .yellow, attention: nil))
+                sessions.append(CodexSession(
+                    id: id,
+                    name: cleanedName.isEmpty ? nil : cleanedName,
+                    threadKind: threadKind,
+                    attachedMainThreadID: sqliteText(statement, index: 8),
+                    title: title,
+                    cwd: cwd,
+                    createdAt: createdAt,
+                    updatedAt: updatedAt,
+                    lastEvent: summary.lastEvent,
+                    errorHint: summary.errorHint,
+                    latestMessage: summary.latestMessage,
+                    completionEventAt: summary.completionEventAt,
+                    lifecycle: summary.lifecycle,
+                    lastActivityAt: summary.lastActivityAt,
+                    status: .yellow,
+                    attention: nil,
+                    turnID: summary.turnID
+                ))
             }
             stepResult = sqlite3_step(statement)
         }
@@ -480,7 +565,7 @@ final class CodexStoreReader {
             let title = preferredTitle(title: object["thread_name"] as? String, cwd: cwd, fallback: id)
             let updatedAt = isoDate((object["updated_at"] as? String) ?? "") ?? Date(timeIntervalSince1970: 0)
             let summary = includeDetails ? sessionTailSummary(threadID: id, rolloutPath: nil, errors: &errors) : SessionEventSummary()
-            sessions.append(CodexSession(id: id, name: nil, threadKind: nil, attachedMainThreadID: nil, title: title, cwd: cwd, createdAt: updatedAt, updatedAt: updatedAt, lastEvent: summary.lastEvent, errorHint: summary.errorHint, latestMessage: summary.latestMessage, completionEventAt: summary.completionEventAt, lifecycle: summary.lifecycle, lastActivityAt: summary.lastActivityAt, status: .yellow, attention: nil))
+            sessions.append(CodexSession(id: id, name: nil, threadKind: nil, attachedMainThreadID: nil, title: title, cwd: cwd, createdAt: updatedAt, updatedAt: updatedAt, lastEvent: summary.lastEvent, errorHint: summary.errorHint, latestMessage: summary.latestMessage, completionEventAt: summary.completionEventAt, lifecycle: summary.lifecycle, lastActivityAt: summary.lastActivityAt, status: .yellow, attention: nil, turnID: summary.turnID))
         }
         if sessions.isEmpty {
             errors.append("session_index.jsonl 未读取到可用会话")
@@ -507,7 +592,23 @@ final class CodexStoreReader {
     private func beginSessionTurn(turnID: String?, eventAt: Date?, summary: inout SessionEventSummary) { summary.lifecycle = .running; summary.turnID = turnID; summary.waitingCallID = nil; summary.completionEventAt = nil; summary.errorHint = nil; summary.lastEvent = "task_started"; summary.lastActivityAt = eventAt }
 
     // 生命周期只接受明确事件；统计、条目完成和未识别记录不会覆盖当前状态。
-    private func applySessionEvent(_ object: [String: Any], summary: inout SessionEventSummary) { let payload = object["payload"] as? [String: Any] ?? [:]; guard let type = (payload["type"] as? String) ?? (object["type"] as? String) else { return }; let turnID = payload["turn_id"] as? String; let eventAt = isoDate(object["timestamp"] as? String ?? ""); if type == "task_started" { beginSessionTurn(turnID: turnID, eventAt: eventAt, summary: &summary); summary.hasLifecycleEvent = true; return }; if let turnID, let currentTurnID = summary.turnID, turnID != currentTurnID { return }; summary.latestMessage = conversationMessage(from: object) ?? summary.latestMessage; if Self.sessionActivityEventTypes.contains(type), let eventAt { summary.lastActivityAt = max(summary.lastActivityAt ?? eventAt, eventAt) }; switch type { case "task_complete": guard let completedAt = completionDate(from: object, eventType: type) else { return }; summary.lifecycle = .completed; summary.turnID = turnID ?? summary.turnID; summary.waitingCallID = nil; summary.completionEventAt = completedAt; summary.lastActivityAt = eventAt ?? completedAt; summary.errorHint = nil; summary.lastEvent = type; summary.hasLifecycleEvent = true; if let message = payload["last_agent_message"] as? String, let cleaned = cleanedConversationText(message) { summary.latestMessage = "Codex：" + cleaned }; case "turn_aborted": summary.lifecycle = .stopped; summary.turnID = turnID ?? summary.turnID; summary.waitingCallID = nil; summary.completionEventAt = nil; summary.errorHint = nil; summary.lastEvent = type; summary.hasLifecycleEvent = true; case "user_message": beginSessionTurn(turnID: turnID ?? summary.turnID, eventAt: eventAt, summary: &summary); case "message" where payload["role"] as? String == "user": if summary.lifecycle != .running { beginSessionTurn(turnID: turnID, eventAt: eventAt, summary: &summary) }; case "function_call", "custom_tool_call": guard summary.lifecycle != .completed && summary.lifecycle != .stopped else { return }; if payload["name"] as? String == "request_user_input", let callID = payload["call_id"] as? String { summary.lifecycle = .waitingInput; summary.waitingCallID = callID; summary.lastEvent = "request_user_input" } else { recordSessionActivity(type, summary: &summary) }; case "function_call_output", "custom_tool_call_output": if let callID = payload["call_id"] as? String, callID == summary.waitingCallID { summary.waitingCallID = nil; summary.lifecycle = .running }; recordSessionActivity(type, summary: &summary); case "reasoning", "agent_message", "message": recordSessionActivity(type, summary: &summary); case "error": guard summary.lifecycle != .completed && summary.lifecycle != .stopped else { return }; summary.lifecycle = .failed; summary.completionEventAt = nil; summary.errorHint = "error"; summary.lastEvent = type; default: break } }
+    private func applySessionEvent(_ object: [String: Any], summary: inout SessionEventSummary) { let payload = object["payload"] as? [String: Any] ?? [:]; guard let type = (payload["type"] as? String) ?? (object["type"] as? String) else { return }; let turnID = payload["turn_id"] as? String; let eventAt = isoDate(object["timestamp"] as? String ?? ""); if type == "task_started" { beginSessionTurn(turnID: turnID, eventAt: eventAt, summary: &summary); summary.hasLifecycleEvent = true; return }; if let turnID, let currentTurnID = summary.turnID, turnID != currentTurnID { return }; summary.latestMessage = conversationMessage(from: object) ?? summary.latestMessage; if Self.sessionActivityEventTypes.contains(type), let eventAt { summary.lastActivityAt = max(summary.lastActivityAt ?? eventAt, eventAt) }; switch type { case "task_complete": guard let completedAt = completionDate(from: object, eventType: type) else { return }; completeSessionTurn(turnID: turnID, completedAt: completedAt, reportedAt: eventAt, message: payload["last_agent_message"] as? String, summary: &summary); case "turn_aborted": summary.lifecycle = .stopped; summary.turnID = turnID ?? summary.turnID; summary.waitingCallID = nil; summary.completionEventAt = nil; summary.errorHint = nil; summary.lastEvent = type; summary.hasLifecycleEvent = true; case "user_message": beginSessionTurn(turnID: turnID ?? summary.turnID, eventAt: eventAt, summary: &summary); case "message" where payload["role"] as? String == "user": if summary.lifecycle != .running { beginSessionTurn(turnID: turnID, eventAt: eventAt, summary: &summary) }; case "function_call", "custom_tool_call": guard summary.lifecycle != .completed && summary.lifecycle != .stopped else { return }; if payload["name"] as? String == "request_user_input", let callID = payload["call_id"] as? String { summary.lifecycle = .waitingInput; summary.waitingCallID = callID; summary.lastEvent = "request_user_input" } else { recordSessionActivity(type, summary: &summary) }; case "function_call_output", "custom_tool_call_output": if let callID = payload["call_id"] as? String, callID == summary.waitingCallID { summary.waitingCallID = nil; summary.lifecycle = .running }; recordSessionActivity(type, summary: &summary); case "reasoning", "agent_message", "message": recordSessionActivity(type, summary: &summary); case "error": guard summary.lifecycle != .completed && summary.lifecycle != .stopped else { return }; summary.lifecycle = .failed; summary.completionEventAt = nil; summary.errorHint = "error"; summary.lastEvent = type; default: break } }
+
+    // 保存 task_complete 的日志时间，轮次完成后的条目活动会继续更新 lastActivityAt。
+    private func completeSessionTurn(turnID: String?, completedAt: Date, reportedAt: Date?, message: String?, summary: inout SessionEventSummary) {
+        summary.lifecycle = .completed
+        summary.turnID = turnID ?? summary.turnID
+        summary.waitingCallID = nil
+        summary.completionEventAt = completedAt
+        summary.completionReportedAt = reportedAt
+        summary.lastActivityAt = reportedAt ?? completedAt
+        summary.errorHint = nil
+        summary.lastEvent = "task_complete"
+        summary.hasLifecycleEvent = true
+        if let message, let cleaned = cleanedConversationText(message) {
+            summary.latestMessage = "Codex：" + cleaned
+        }
+    }
 
     // 普通活动可恢复未知或失败状态，但不能把等待、已停止、已完成任务重新标记为运行。
     private func recordSessionActivity(_ type: String, summary: inout SessionEventSummary) { guard summary.lifecycle != .completed && summary.lifecycle != .stopped && summary.waitingCallID == nil else { return }; summary.lifecycle = .running; summary.completionEventAt = nil; summary.errorHint = nil; summary.lastEvent = type }

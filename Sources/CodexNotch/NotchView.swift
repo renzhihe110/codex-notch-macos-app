@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // 驱动刘海视图的轻量状态，便于 AppKit 窗口控制器同步展开尺寸。
@@ -11,6 +12,20 @@ final class NotchViewModel: ObservableObject {
     @Published var expandedScale: CGFloat
     @Published var selectedSessionIndex: Int
     @Published var isPinned: Bool
+
+    // 键盘导航和三种列表布局读取同一份可见会话。
+    var visibleSessions: [CodexSession] {
+        let limit = isPresentedFromCapsule ? NotchState.floatingSessionLimit : NotchWindowMetrics.visibleSessionLimit
+        return Array(state.listSessions.prefix(limit))
+    }
+
+    var selectedSession: CodexSession? {
+        let sessions = visibleSessions
+        guard sessions.indices.contains(selectedSessionIndex) else {
+            return nil
+        }
+        return sessions[selectedSessionIndex]
+    }
 
     init(state: NotchState, isExpanded: Bool = false, collapsedHeight: CGFloat = NotchWindowMetrics.defaultCollapsedHeight) {
         self.state = state
@@ -44,12 +59,20 @@ struct NotchView: View {
     @ObservedObject private var directoryColorSettings = DirectoryColorSettings.shared
     // 监听运行态粒子偏好，设置页切换后立即刷新可见任务卡。
     @ObservedObject private var particleEffectSettings = ParticleEffectSettings.shared
+    @ObservedObject private var capsuleSettings = CapsuleSettings.shared
     // 监听 Codex 官方待查看状态，主窗口查看任务后自动恢复绿色已完成胶囊。
     @ObservedObject private var completionReadStore = CompletionReadStore.shared
     @State private var collapsedCarouselIndex = 0
     // 大小窗各自记录悬浮按钮，统一热区尺寸同时用于标题栏高度，避免命中区域被裁切。
     @State private var hoveredFloatingHeaderButton: String?
     private let floatingHeaderHitSize: CGFloat = 40
+    // 缓存系统应用图标，任务列表刷新时复用同一份图片。
+    private static let chatGPTTaskIcon = taskApplicationIcon(
+        preferredURL: URL(fileURLWithPath: "/Applications/ChatGPT.app", isDirectory: true),
+        bundleIdentifiers: ["com.openai.chat", "com.openai.codex"]
+    )
+    private static let orcaTaskIcon = (OrcaChatNavigator.runningApplication()?.bundleURL ?? OrcaCLI.installedApplicationURL)
+        .map { NSWorkspace.shared.icon(forFile: $0.path) }
     // 展开态布局常量放在 NotchWindowMetrics，确保视图和窗口按同一尺寸模型收缩。
     // 收起态轮播红黄灯会话，避免多个任务时只看到最新一条。
     private let collapsedCarouselTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
@@ -70,6 +93,7 @@ struct NotchView: View {
             Button(model.isPresentedFromCapsule ? "切换到刘海居中模式" : "切换到悬浮模式") {
                 onToggleMode()
             }
+            .disabled(!capsuleSettings.isPetVisible)
             Divider()
             Button("设置...") {
                 onOpenSettings()
@@ -186,7 +210,7 @@ struct NotchView: View {
     // 保持最近活动顺序和现有读取上限，超过约四条时在小窗内部滚动。
     private var compactFloatingTaskList: some View {
         Group {
-            if floatingVisibleSessions.isEmpty {
+            if model.visibleSessions.isEmpty {
                 Text("暂无任务")
                     .font(fontSettings.font(size: 14))
                     .foregroundStyle(.white.opacity(0.40))
@@ -196,7 +220,7 @@ struct NotchView: View {
                     ScrollView {
                         // 与主窗口保持相同的卡片间距，避免相邻圆角边框连在一起。
                         LazyVStack(spacing: 6) {
-                            ForEach(floatingVisibleSessions) { session in
+                            ForEach(model.visibleSessions) { session in
                                 compactFloatingTaskRow(session)
                                     .id(session.id)
                             }
@@ -205,10 +229,10 @@ struct NotchView: View {
                     // never 覆盖 macOS 鼠标输入时的显示策略，仅隐藏外观，不禁用滚动。
                     .scrollIndicators(.never)
                     .onAppear {
-                        scrollCompactSelection(using: proxy)
+                        scrollSelection(using: proxy)
                     }
                     .onChange(of: model.selectedSessionIndex) { _ in
-                        scrollCompactSelection(using: proxy)
+                        scrollSelection(using: proxy)
                     }
                 }
             }
@@ -217,26 +241,22 @@ struct NotchView: View {
     }
 
     // 键盘移动时滚动到真实选中会话，避免回车打开看不见的任务。
-    private func scrollCompactSelection(using proxy: ScrollViewProxy) {
-        let sessions = floatingVisibleSessions
-        guard sessions.indices.contains(model.selectedSessionIndex) else {
+    private func scrollSelection(using proxy: ScrollViewProxy) {
+        guard let session = model.selectedSession else {
             return
         }
-        proxy.scrollTo(sessions[model.selectedSessionIndex].id, anchor: .center)
+        proxy.scrollTo(session.id, anchor: .center)
     }
 
     // 使用整数大字号和更清晰的字重；标题仍限制为约十二个 16pt 中文字宽。
     private func compactFloatingTaskRow(_ session: CodexSession) -> some View {
-        let isSelected = model.state.sessions.indices.contains(model.selectedSessionIndex) && model.state.sessions[model.selectedSessionIndex].id == session.id
+        let isSelected = model.selectedSession?.id == session.id
         let isRunning = isFloatingTaskRunning(session)
         return Button {
             onSelectSession(session)
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: compactFloatingTaskSymbol(session))
-                    .font(fontSettings.font(size: 16, weight: .semibold))
-                    .foregroundStyle(completionReadStore.isUnread(session) ? Color(red: 0.18, green: 0.58, blue: 1.0) : floatingTaskColor(session))
-                    .frame(width: 20, height: 20)
+                taskSourceIcon(session, size: 20)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.displayTitle)
                         .font(fontSettings.font(size: 16, weight: .semibold))
@@ -244,12 +264,22 @@ struct NotchView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 192, alignment: .leading)
-                    Text(session.cwdHint)
-                        .font(fontSettings.font(size: 12, weight: .medium))
-                        .foregroundStyle(directoryColorSettings.color)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(session.cwd)
+                    HStack(spacing: 4) {
+                        Text(session.sourceLabel)
+                            .foregroundStyle(.white.opacity(0.52))
+                            .fixedSize()
+                        Text(session.cwdHint)
+                            .foregroundStyle(directoryColorSettings.color)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(session.cwd)
+                        if session.orcaTarget != nil {
+                            Text(session.activityText)
+                                .foregroundStyle(.white.opacity(0.52))
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(fontSettings.font(size: 12, weight: .medium))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // 线程类型紧靠状态左侧，两者靠右排列，不随项目目录长度移动。
@@ -280,23 +310,9 @@ struct NotchView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(session.displayTitle))
+        .accessibilityValue(Text("\(session.sourceLabel)，\(session.cwdHint)，\(compactFloatingStatusText(session))"))
         .help("\(session.displayTitle)\n\(session.cwd)")
-    }
-
-    // 小窗图标按生命周期显示，完成和待查看共用对齐的圆形对勾。
-    private func compactFloatingTaskSymbol(_ session: CodexSession) -> String {
-        switch session.lifecycle {
-        case .running:
-            return "gearshape.2"
-        case .completed:
-            return session.isCompleted ? "checkmark.circle" : "questionmark.circle"
-        case .waitingInput, .failed:
-            return "exclamationmark.circle"
-        case .stopped:
-            return "stop.circle"
-        case .unknown:
-            return "questionmark.circle"
-        }
     }
 
     // 只缩短可信运行和完成文案，未知、等待、失败等状态继续保留原语义。
@@ -307,7 +323,7 @@ struct NotchView: View {
         if isFloatingTaskRunning(session) {
             return "运行"
         }
-        if session.isCompleted {
+        if session.isListCompleted {
             return "完成"
         }
         return session.statusLabel
@@ -411,7 +427,7 @@ struct NotchView: View {
     // 主区最多展示 15 条真实主任务，超过可视区域时在卡片内滚动。
     private var floatingTaskList: some View {
         Group {
-            if floatingVisibleSessions.isEmpty {
+            if model.visibleSessions.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "tray")
                         .font(fontSettings.font(size: 22))
@@ -421,15 +437,25 @@ struct NotchView: View {
                 .foregroundStyle(.white.opacity(0.40))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(floatingVisibleSessions) { session in
-                            floatingTaskRow(session)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(model.visibleSessions) { session in
+                                floatingTaskRow(session)
+                                    .id(session.id)
+                            }
                         }
+                        // 顶部和两侧留白与任务间距一致，避免首行与边缘描边被裁切。
+                        .padding([.top, .horizontal], 6)
+                        .frame(maxWidth: .infinity, alignment: .top)
                     }
-                    // 顶部和两侧保留与任务间距一致的空白，避免首行与边缘描边被裁切。
-                    .padding([.top, .horizontal], 6)
-                    .frame(maxWidth: .infinity, alignment: .top)
+                    .scrollIndicators(.never)
+                    .onAppear {
+                        scrollSelection(using: proxy)
+                    }
+                    .onChange(of: model.selectedSessionIndex) { _ in
+                        scrollSelection(using: proxy)
+                    }
                 }
             }
         }
@@ -457,23 +483,19 @@ struct NotchView: View {
         }
     }
 
-    private var floatingVisibleSessions: [CodexSession] {
-        Array(model.state.sessions.prefix(15))
-    }
-
     // 扣除顶部 14pt、标题栏、底部摘要 38pt 和两段 10pt 间距，剩余高度交给任务区。
     private var floatingTaskListHeight: CGFloat { max(0, floatingDashboardSettings.size.height - (14 + floatingHeaderHitSize + 38 + 2 * 10)) }
 
     private func floatingTaskRow(_ session: CodexSession) -> some View {
-        Button {
+        let isSelected = model.selectedSession?.id == session.id
+        let isRunning = isFloatingTaskRunning(session)
+        let idleBorder = isSelected ? Color.white.opacity(0.24) : Color(red: 0.165, green: 0.188, blue: 0.216)
+        let border = isRunning ? Color(red: 0.941, green: 0.725, blue: 0.325).opacity(0.82) : idleBorder
+        return Button {
             onSelectSession(session)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: floatingTaskSymbol(session))
-                    .font(fontSettings.font(size: 14, weight: .semibold))
-                    .foregroundStyle(floatingTaskAccent(session))
-                    .frame(width: 30, height: 30)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(floatingTaskStatusBackground(session)))
+                taskSourceIcon(session, size: 30)
                 VStack(alignment: .leading, spacing: 4) {
                     // 类型标签独立于状态胶囊，同名任务也能识别主线程和侧边栏。
                     HStack(spacing: 6) {
@@ -486,11 +508,14 @@ struct NotchView: View {
                                 .font(fontSettings.font(size: 11, weight: .medium))
                         }
                     }
-                    // 项目目录单独着色并放在开头，保证长消息截断后仍可识别。
-                    HStack(spacing: 0) { Text(session.cwdHint).foregroundStyle(directoryColorSettings.color); Text(floatingTaskSubtitleDetails(session)) }
-                        .font(fontSettings.font(size: 15))
-                        .foregroundStyle(.white.opacity(0.54))
-                        .lineLimit(1)
+                    HStack(spacing: 0) {
+                        Text("\(session.sourceLabel) · ").fixedSize()
+                        Text(session.cwdHint).foregroundStyle(directoryColorSettings.color)
+                        Text(floatingTaskSubtitleDetails(session))
+                    }
+                    .font(fontSettings.font(size: 15))
+                    .foregroundStyle(.white.opacity(0.54))
+                    .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Text(floatingStatusText(for: session))
@@ -505,11 +530,15 @@ struct NotchView: View {
             .background(ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(red: 0.090, green: 0.102, blue: 0.118))
                 // 运行态在内容下方绘制用户选择的粒子效果，保持文字和按钮命中不受影响。
-                if isFloatingTaskRunning(session) { RunningTaskParticleBackground(effect: particleEffectSettings.effect) }
+                if isRunning {
+                    RunningTaskParticleBackground(effect: particleEffectSettings.effect)
+                }
             }.clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous)))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(isFloatingTaskRunning(session) ? Color(red: 0.941, green: 0.725, blue: 0.325).opacity(0.82) : Color(red: 0.165, green: 0.188, blue: 0.216), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(border, lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(session.displayTitle))
+        .accessibilityValue(Text("\(session.sourceLabel)，\(session.cwdHint)，\(floatingStatusText(for: session))"))
     }
 
     // 只有当前文案语义为运行中的黄灯任务播放粒子，等待处理和停滞状态保持静止。
@@ -517,9 +546,33 @@ struct NotchView: View {
         session.lifecycle == .running && session.attention == nil
     }
 
-    // 图标与状态标签都仅反映真实会话状态，任务标题不再影响颜色。
-    private func floatingTaskAccent(_ session: CodexSession) -> Color {
-        return floatingTaskColor(session)
+    // 图标按会话来源选择，行的辅助功能说明已经包含来源。
+    private func taskSourceIcon(_ session: CodexSession, size: CGFloat) -> some View {
+        let isOrca = session.orcaTarget != nil
+        let icon = isOrca ? Self.orcaTaskIcon : Self.chatGPTTaskIcon
+        return Group {
+            if let icon {
+                Image(nsImage: icon)
+                    .renderingMode(.original)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Image(systemName: isOrca ? "water.waves" : "bubble.left.fill")
+                    .font(.system(size: size * 0.6, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.76))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    private static func taskApplicationIcon(preferredURL: URL, bundleIdentifiers: [String]) -> NSImage? {
+        let workspace = NSWorkspace.shared
+        if FileManager.default.fileExists(atPath: preferredURL.path) {
+            return workspace.icon(forFile: preferredURL.path)
+        }
+        let applicationURL = bundleIdentifiers.lazy.compactMap { workspace.urlForApplication(withBundleIdentifier: $0) }.first
+        return applicationURL.map { workspace.icon(forFile: $0.path) }
     }
 
     private func floatingTaskColor(_ session: CodexSession) -> Color {
@@ -554,24 +607,11 @@ struct NotchView: View {
         completionReadStore.isUnread(session) ? Color(red: 0.035, green: 0.424, blue: 0.839) : floatingTaskStatusBackground(session)
     }
 
-    private func floatingTaskSymbol(_ session: CodexSession) -> String {
-        let title = session.displayTitle.lowercased()
-        if title.contains("文档") || title.contains("说明") || title.contains("readme") || title.hasPrefix("pr ") || title.contains("pull request") { return "doc.text" }
-        if title.contains("修复") || title.contains("bug") { return "ladybug" }
-        if title.contains("测试") || title.contains("运行") { return "checkmark.circle" }
-        if title.contains("代码") || title.contains("组件") || title.contains("插件") { return "cube" }
-        switch session.status {
-        case .red:
-            return "exclamationmark.triangle"
-        case .yellow:
-            return "gearshape.2"
-        case .green:
-            return "checkmark.circle"
-        }
-    }
-
     // 副标题组合工作目录和原始 title，目录本身由独立 Text 使用用户选择的颜色。
     private func floatingTaskSubtitleDetails(_ session: CodexSession) -> String {
+        if session.orcaTarget != nil {
+            return " · \(session.activityText)"
+        }
         guard let sourceTitle = session.displaySourceTitle else { return "" }
         return " · \(sourceTitle)"
     }
@@ -728,14 +768,14 @@ struct NotchView: View {
             // 列表区域随内容收缩，超过最大窗口高度时在内部滚动而不是撑破窗口。
             ScrollViewReader { proxy in
                 ScrollView {
-                    if visibleSessions.isEmpty {
+                    if model.visibleSessions.isEmpty {
                         Text("暂无活跃会话")
                             .font(fontSettings.font(size: 13 * expandedContentScale))
                             .foregroundStyle(.white.opacity(0.62))
                             .frame(maxWidth: .infinity, minHeight: 46 * expandedContentScale)
                     } else {
                         VStack(spacing: NotchWindowMetrics.expandedListSpacing * expandedContentScale) {
-                            ForEach(Array(visibleSessions.enumerated()), id: \.element.id) { index, session in
+                            ForEach(Array(model.visibleSessions.enumerated()), id: \.element.id) { index, session in
                                 SessionRow(session: session, isSelected: index == model.selectedSessionIndex, scale: expandedContentScale, onOpen: {
                                     onSelectSession(session)
                                 })
@@ -747,28 +787,17 @@ struct NotchView: View {
                 }
                 .scrollIndicators(.never)
                 .onChange(of: model.selectedSessionIndex) { _ in
-                    scrollSelectedSession(with: proxy)
+                    scrollSelection(using: proxy)
                 }
                 .onChange(of: model.isExpanded) { isExpanded in
                     if isExpanded {
-                        scrollSelectedSession(with: proxy)
+                        scrollSelection(using: proxy)
                     }
                 }
             }
             .frame(height: expandedListHeight)
             .frame(maxWidth: .infinity)
         }
-    }
-
-    // 展开态固定只展示前 8 条，键盘选择和滚动也限定在同一可见集合内。
-    private var visibleSessions: [CodexSession] {
-        Array(model.state.sessions.prefix(NotchWindowMetrics.visibleSessionLimit))
-    }
-
-    // 键盘选择行变化时把目标行带回视野，避免选中项滚到不可见区域。
-    private func scrollSelectedSession(with proxy: ScrollViewProxy) {
-        guard visibleSessions.indices.contains(model.selectedSessionIndex) else { return }
-        proxy.scrollTo(visibleSessions[model.selectedSessionIndex].id, anchor: .center)
     }
 
     private func relativeText(for date: Date) -> String {
@@ -867,11 +896,16 @@ private struct SessionRow: View {
                             .lineLimit(1)
                     }
                     HStack(spacing: 6 * scale) {
+                        Text(session.sourceLabel)
+                            .fixedSize()
                         Text(session.cwdHint)
                             .lineLimit(1)
                         Text(session.activityText)
                             .lineLimit(1)
-                        if let attention = session.attention {
+                        if session.orcaTarget != nil {
+                            Text(session.statusLabel)
+                                .lineLimit(1)
+                        } else if let attention = session.attention {
                             Text(attention.shortLabel)
                                 .foregroundStyle(Color(red: 1.0, green: 0.76, blue: 0.34))
                                 .lineLimit(1)
@@ -883,6 +917,8 @@ private struct SessionRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text(session.displayTitle))
+            .accessibilityValue(Text("\(session.sourceLabel)，\(session.cwdHint)，\(session.statusLabel)"))
         }
         .padding(.horizontal, 8 * scale)
         .padding(.vertical, 6 * scale)

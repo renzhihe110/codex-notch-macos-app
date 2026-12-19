@@ -2,12 +2,16 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// 负责从会话点击跳转到 Codex，优先保持用户在 Codex App 内。
+// 把选中的任务交给其来源应用。
 final class JumpRouter {
     private let workspace: NSWorkspace
     private let codexBundleIdentifier = "com.openai.codex"
     private let codexApplicationURL = URL(fileURLWithPath: "/Applications/Codex.app")
     private let codexExecutableCandidates = ["/Applications/Codex.app/Contents/Resources/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
+    // 点击可能连续触发。串行执行 Orca 导航，保证切工作区和选标签页成对完成。
+    private let orcaNavigationQueue = DispatchQueue(label: "local.codex.notch.orca-navigation", qos: .userInitiated)
+    private let orcaUnreadReader = CodexOfficialUnreadReader(localHostOnly: true)
+    private var latestJumpID = UUID()
 
     init(workspace: NSWorkspace = .shared) {
         self.workspace = workspace
@@ -20,6 +24,7 @@ final class JumpRouter {
             completion(.failure(.clearUnreadFailed("请在系统设置 → 隐私与安全性 → 辅助功能中允许 Codex 悬浮助手，然后再次点击按钮。")))
             return
         }
+        latestJumpID = UUID()
         openInstalledCodexApp { [weak self] didOpen in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -58,8 +63,35 @@ final class JumpRouter {
         }
     }
 
-    // 侧边聊天跳转到所属主线程，关联未知时使用当前会话 ID；深链与终端兜底使用同一目标。
-    func jump(to session: CodexSession, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+    func jump(to session: CodexSession, fromCompletionPopup: Bool = false, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+        let jumpID = UUID()
+        latestJumpID = jumpID
+        // 完成事件可能早于 Orca 列表刷新，点击时用原始线程 ID 查找当前会话。
+        if fromCompletionPopup {
+            orcaNavigationQueue.async { [weak self] in
+                let target = session.orcaTarget ?? OrcaStoreReader.completionTarget(for: session)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.latestJumpID == jumpID else {
+                        return
+                    }
+                    if let target {
+                        self.openOrca(target: target, jumpID: jumpID, fromCompletionPopup: true, completion: completion)
+                    } else {
+                        self.openCodex(to: session, completion: completion)
+                    }
+                }
+            }
+            return
+        }
+        if let target = session.orcaTarget {
+            openOrca(target: target, jumpID: jumpID, fromCompletionPopup: false, completion: completion)
+            return
+        }
+        openCodex(to: session, completion: completion)
+    }
+
+    // 侧边聊天跳转到所属主线程；深链与终端兜底使用同一目标。
+    private func openCodex(to session: CodexSession, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
         let threadID = session.attachedMainThreadID ?? session.id
         if openThreadDeepLink(threadID: threadID) {
             activateCodexAppSoon(completion: completion)
@@ -75,10 +107,122 @@ final class JumpRouter {
         }
     }
 
+    private func openOrca(target: OrcaSessionTarget, jumpID: UUID, fromCompletionPopup: Bool, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+        let runningApplication = OrcaChatNavigator.runningApplication()
+        if let runningApplication, runningApplication.isActive || runningApplication.activate(options: [.activateIgnoringOtherApps]) {
+            navigateOrca(to: target, in: runningApplication, jumpID: jumpID, fromCompletionPopup: fromCompletionPopup, completion: completion)
+            return
+        }
+
+        guard let url = runningApplication?.bundleURL ?? OrcaCLI.installedApplicationURL else {
+            completion(.failure(.orcaUnavailable))
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        workspace.openApplication(at: url, configuration: configuration) { [weak self] application, error in
+            guard let self else {
+                return
+            }
+            guard let application, error == nil else {
+                completion(.failure(.orcaUnavailable))
+                return
+            }
+            self.navigateOrca(to: target, in: application, jumpID: jumpID, fromCompletionPopup: fromCompletionPopup, completion: completion)
+        }
+    }
+
+    private func navigateOrca(to target: OrcaSessionTarget, in application: NSRunningApplication, jumpID: UUID, fromCompletionPopup: Bool, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+        let processID = application.processIdentifier
+        orcaNavigationQueue.async {
+            switch target {
+            case .application:
+                completion(fromCompletionPopup ? .failure(.orcaTaskUnavailable) : .success(()))
+                return
+            case .chat(let sessionID, let worktreeID):
+                guard OrcaChatNavigator.focus(sessionID: sessionID, worktreeID: worktreeID, processID: processID) else {
+                    completion(.failure(.orcaTaskUnavailable))
+                    return
+                }
+            case .terminal(_, let worktreeID, let paneKey):
+                guard OrcaCLI.focusTerminal(worktreeID: worktreeID, paneKey: paneKey) else {
+                    completion(fromCompletionPopup ? .failure(.orcaTaskUnavailable) : .success(()))
+                    return
+                }
+            }
+            // 完成弹窗定位后停留在 Orca；Codex 的已读确认需要切换前台应用。
+            guard !fromCompletionPopup, let threadID = OrcaStoreReader.codexThreadID(for: target),
+                  self.orcaUnreadReader.isLocalThreadUnread(threadID, locateDatabase: true) == true else {
+                completion(.success(()))
+                return
+            }
+            DispatchQueue.main.async {
+                self.acknowledgeCodexThread(threadID, from: application, jumpID: jumpID, completion: completion)
+            }
+        }
+    }
+
+    // 由 Codex 自己查看并确认对应本地线程，完成后恢复用户刚定位到的 Orca 窗口。
+    private func acknowledgeCodexThread(_ threadID: String, from orca: NSRunningApplication, jumpID: UUID, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+        guard latestJumpID == jumpID else {
+            return
+        }
+        guard orca.isActive, let url = codexThreadDeepLinkURL(threadID: threadID, localOnly: true) else {
+            completion(.success(()))
+            return
+        }
+        let codexURL = workspace.urlForApplication(withBundleIdentifier: codexBundleIdentifier) ?? codexApplicationURL
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        workspace.open([url], withApplicationAt: codexURL, configuration: configuration) { [weak self] codex, error in
+            DispatchQueue.main.async {
+                guard let self, self.latestJumpID == jumpID else {
+                    return
+                }
+                guard let codex, error == nil else {
+                    completion(.failure(.orcaCodexReadUnconfirmed))
+                    return
+                }
+                self.waitForCodexRead(threadID, orca: orca, codex: codex, jumpID: jumpID, deadline: .now() + 3, completion: completion)
+            }
+        }
+    }
+
+    private func waitForCodexRead(_ threadID: String, orca: NSRunningApplication, codex: NSRunningApplication, jumpID: UUID, deadline: DispatchTime, completion: @escaping (Result<Void, JumpRouterError>) -> Void) {
+        orcaNavigationQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else {
+                return
+            }
+            let didRead = self.orcaUnreadReader.isLocalThreadUnread(threadID) == false
+            DispatchQueue.main.async {
+                guard self.latestJumpID == jumpID else {
+                    return
+                }
+                if let activeApp = self.workspace.frontmostApplication,
+                   activeApp.processIdentifier != codex.processIdentifier,
+                   activeApp.processIdentifier != orca.processIdentifier {
+                    completion(.success(()))
+                    return
+                }
+                if didRead || DispatchTime.now() >= deadline {
+                    if codex.isActive && !orca.isTerminated {
+                        _ = orca.activate(options: [.activateIgnoringOtherApps])
+                    }
+                    completion(didRead ? .success(()) : .failure(.orcaCodexReadUnconfirmed))
+                    return
+                }
+                self.waitForCodexRead(threadID, orca: orca, codex: codex, jumpID: jumpID, deadline: deadline, completion: completion)
+            }
+        }
+    }
+
     // 深链只能接受 UUID 形态的本地 conversation id，避免把异常字符串塞进 URL。
-    private func codexThreadDeepLinkURL(threadID: String) -> URL? {
+    private func codexThreadDeepLinkURL(threadID: String, localOnly: Bool = false) -> URL? {
         let trimmedID = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isUUIDLike(trimmedID) else { return nil }
+        if localOnly {
+            return URL(string: "codex://threads/\(trimmedID)?hostId=local")
+        }
         return URL(string: "codex://threads/\(trimmedID)")
     }
 
@@ -184,6 +328,9 @@ final class JumpRouter {
 // 给 UI 提供短错误，同时保留完整 thread id 方便用户手动处理。
 enum JumpRouterError: LocalizedError {
     case unavailable(threadID: String)
+    case orcaUnavailable
+    case orcaTaskUnavailable
+    case orcaCodexReadUnconfirmed
     // 清除操作保留具体失败原因，便于用户处理权限或应用状态。
     case clearUnreadFailed(String)
 
@@ -191,6 +338,12 @@ enum JumpRouterError: LocalizedError {
         switch self {
         case .unavailable(let threadID):
             return "跳转失败，thread: \(threadID)"
+        case .orcaUnavailable:
+            return "无法打开 Orca"
+        case .orcaTaskUnavailable:
+            return "Orca 已打开，未能定位到此任务"
+        case .orcaCodexReadUnconfirmed:
+            return "已定位 Orca，未能确认对应 Codex 聊天已读"
         case .clearUnreadFailed(let message):
             return message
         }
