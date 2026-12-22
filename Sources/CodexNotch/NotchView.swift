@@ -1,10 +1,12 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // 驱动刘海视图的轻量状态，便于 AppKit 窗口控制器同步展开尺寸。
 final class NotchViewModel: ObservableObject {
     @Published var state: NotchState
     @Published var isExpanded: Bool
+    @Published var isWindowVisible = false
     // 展开来源决定面板顶角：胶囊入口用圆顶，刘海入口用平顶。
     @Published var isPresentedFromCapsule: Bool
     @Published var jumpError: String?
@@ -79,7 +81,10 @@ struct NotchView: View {
 
     var body: some View {
         Group {
-            if model.isExpanded && model.isPresentedFromCapsule {
+            // 收起后隐藏的入口不创建状态灯动画，钉住的面板保留滚动位置。
+            if !model.isWindowVisible && !model.isExpanded {
+                EmptyView()
+            } else if model.isExpanded && model.isPresentedFromCapsule {
                 floatingDashboard
             } else {
                 notchBody
@@ -103,8 +108,12 @@ struct NotchView: View {
                 onQuit()
             }
         }
-        .onReceive(collapsedCarouselTimer) { _ in
-            advanceCollapsedCarousel()
+        .background {
+            if model.isWindowVisible && !model.isExpanded && collapsedCarouselSessions.count > 1 {
+                Color.clear.onReceive(collapsedCarouselTimer) { _ in
+                    advanceCollapsedCarousel()
+                }
+            }
         }
         .onChange(of: model.state.sessions) { _ in
             normalizeCollapsedCarouselIndex()
@@ -301,7 +310,7 @@ struct NotchView: View {
             .background(ZStack {
                 isRunning ? floatingTaskStatusBackground(session).opacity(0.45) : Color.white.opacity(isSelected ? 0.04 : 0)
                 // 复用完整面板的运行态粒子与效果偏好，动画只绘制在当前行文字下方。
-                if isRunning {
+                if isRunning && model.isWindowVisible {
                     RunningTaskParticleBackground(effect: particleEffectSettings.effect)
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous)))
@@ -530,7 +539,7 @@ struct NotchView: View {
             .background(ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(red: 0.090, green: 0.102, blue: 0.118))
                 // 运行态在内容下方绘制用户选择的粒子效果，保持文字和按钮命中不受影响。
-                if isRunning {
+                if isRunning && model.isWindowVisible {
                     RunningTaskParticleBackground(effect: particleEffectSettings.effect)
                 }
             }.clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous)))

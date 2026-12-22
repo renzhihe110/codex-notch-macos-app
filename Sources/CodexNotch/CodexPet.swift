@@ -167,6 +167,13 @@ final class CodexPet {
         return resolvedCandidatePath.hasPrefix(resolvedDirectoryPath + "/")
     }
 
+    // 切换主题或系统内存紧张时释放派生帧，当前已展示的图片由视图持有。
+    func releaseCachedFrames() {
+        frameCache.removeAll()
+        themedAtlasCache.removeAll()
+        themedFrameCache.removeAll()
+    }
+
     // 按图集顶端起算的行列裁切帧，避免每次刷新悬浮窗都重复解码 WebP。
     func frames(for pose: CodexPetPose) -> [NSImage] {
         if let cached = frameCache[pose] { return cached }

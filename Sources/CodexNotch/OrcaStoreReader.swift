@@ -97,50 +97,134 @@ enum OrcaStoreReader {
     private static let chatDatabase = supportDirectory.appendingPathComponent("agent-session-domain.db")
     private static let terminalDatabase = supportDirectory.appendingPathComponent("agent-hooks/agent-identities.db")
 
-    static func loadSnapshot() -> OrcaTaskSnapshot {
+    // 仅在 Orca 串行刷新队列使用。当前关联和已读确认始终实时查询。
+    final class TurnCache {
+        private struct Stamp: Equatable {
+            let file: UInt64
+            let size: UInt64
+            let modified: Date
+        }
+
+        private var previous: [Stamp] = []
+        private var sessions = Set<String>()
+        private var turns: [String: Set<String>] = [:]
+        private var loadedAt = Date.distantPast
+
+        private func stamps() -> [Stamp] {
+            var result: [Stamp] = []
+            for path in [OrcaStoreReader.chatDatabase.path, OrcaStoreReader.chatDatabase.path + "-wal"] {
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+                      let file = attributes[.systemFileNumber] as? NSNumber,
+                      let size = attributes[.size] as? NSNumber,
+                      let modified = attributes[.modificationDate] as? Date else {
+                    return []
+                }
+                result.append(Stamp(file: file.uint64Value, size: size.uint64Value, modified: modified))
+            }
+            return result
+        }
+
+        func load(_ database: OpaquePointer, ids: Set<String>) -> [String: Set<String>] {
+            let current = stamps()
+            if !current.isEmpty, current == previous, ids == sessions, Date().timeIntervalSince(loadedAt) < 30 {
+                return turns
+            }
+            turns = OrcaStoreReader.groupedValues(database, inputIDs: ids, sql: OrcaStoreReader.turnSQL)
+            previous = turns.isEmpty ? [] : current
+            sessions = ids
+            loadedAt = Date()
+            return turns
+        }
+    }
+
+    static func loadSnapshot(turnCache: TurnCache = TurnCache()) -> OrcaTaskSnapshot {
         let agents = loadAgents()
         var seen = Set<String>()
         var sessions: [CodexSession] = []
+        var displayedTargets: [Int: OrcaSessionTarget] = [:]
         for agent in agents.sorted(by: { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }) {
-            guard var session = agent.displaySession, seen.insert(session.id).inserted else {
+            guard let session = agent.displaySession, seen.insert(session.id).inserted else {
                 continue
             }
             // 仅解析候选卡片的当前关联，历史 handle 可能已经被其他聊天复用。
             if agent.agent == "codex", let target = session.orcaTarget {
-                session.linkedCodexThreadID = codexThreadID(for: target)
-                if case .chat(let sessionID, _) = target {
-                    session.orcaTurnIDs = codexTurnIDs(sessionID: sessionID)
-                }
+                displayedTargets[sessions.count] = target
             }
             sessions.append(session)
             if sessions.count == NotchState.floatingSessionLimit {
                 break
             }
         }
-        return OrcaTaskSnapshot(sessions: sessions, readCodexThreads: readCodexThreads(for: agents))
-    }
-
-    // Orca 按 pane 记录已读时间。只有已读时间覆盖当前完成轮次才允许同步。
-    private static func readCodexThreads(for agents: [Agent]) -> [String: OrcaReadConfirmation] {
-        guard !agents.isEmpty, let readMarks = loadReadMarks() else {
-            return [:]
-        }
-
-        var confirmations: [String: OrcaReadConfirmation] = [:]
+        // 首先筛出真正需要确认的已读记录，再与展示列表共用本轮数据库查询。
+        let readMarks = agents.isEmpty ? nil : loadReadMarks()
+        var pending: [(OrcaSessionTarget, OrcaReadConfirmation)] = []
         for agent in agents where agent.agent == "codex" && agent.state == "done" {
             guard let paneKey = agent.paneKey, let completedAt = agent.updatedAt, completedAt > 0,
-                  let readAt = readMarks.acknowledgedAgentsByPaneKey?[paneKey], readAt >= completedAt,
-                  readMarks.manuallyUnreadTurnsByPaneKey?[paneKey] == nil,
-                  let target = agent.displaySession?.orcaTarget, let threadID = codexThreadID(for: target) else {
+                  let readAt = readMarks?.acknowledgedAgentsByPaneKey?[paneKey], readAt >= completedAt,
+                  readMarks?.manuallyUnreadTurnsByPaneKey?[paneKey] == nil,
+                  let target = agent.displaySession?.orcaTarget else {
                 continue
             }
             let confirmation = OrcaReadConfirmation(completedAt: Date(timeIntervalSince1970: completedAt / 1000), readAt: Date(timeIntervalSince1970: readAt / 1000))
+            pending.append((target, confirmation))
+        }
+
+        var chatIDs = Set<String>()
+        var terminalIDs = Set<String>()
+        let displayedChats = Set(displayedTargets.values.compactMap { target -> String? in
+            if case .chat(let id, _) = target {
+                return id
+            }
+            return nil
+        })
+        for target in Array(displayedTargets.values) + pending.map({ $0.0 }) {
+            switch target {
+            case .chat(let id, _):
+                chatIDs.insert(id)
+            case .terminal(let id, _, _):
+                terminalIDs.insert(id)
+            case .application:
+                break
+            }
+        }
+
+        var chats: [String: Set<String>] = [:]
+        var turns: [String: Set<String>] = [:]
+        if !chatIDs.isEmpty {
+            withDatabase(chatDatabase) { database in
+                chats = groupedValues(database, inputIDs: chatIDs, sql: chatSQL)
+                turns = turnCache.load(database, ids: displayedChats)
+            }
+        }
+        let terminals = groupedValues(in: terminalDatabase, inputIDs: terminalIDs, sql: terminalSQL)
+        func threadID(for target: OrcaSessionTarget) -> String? {
+            switch target {
+            case .chat(let id, _):
+                return uniqueThreadID(chats[id])
+            case .terminal(let id, _, _):
+                return uniqueThreadID(terminals[id])
+            case .application:
+                return nil
+            }
+        }
+
+        for (index, target) in displayedTargets {
+            sessions[index].linkedCodexThreadID = threadID(for: target)
+            if case .chat(let id, _) = target {
+                sessions[index].orcaTurnIDs = turns[id] ?? []
+            }
+        }
+        var confirmations: [String: OrcaReadConfirmation] = [:]
+        for (target, confirmation) in pending {
+            guard let threadID = threadID(for: target) else {
+                continue
+            }
             if let previous = confirmations[threadID], (previous.completedAt, previous.readAt) >= (confirmation.completedAt, confirmation.readAt) {
                 continue
             }
             confirmations[threadID] = confirmation
         }
-        return confirmations
+        return OrcaTaskSnapshot(sessions: sessions, readCodexThreads: confirmations)
     }
 
     private static func loadReadMarks() -> ReadMarks? {
@@ -198,16 +282,17 @@ enum OrcaStoreReader {
 
     // 只读取当前聊天历史中的主轮次，包括恢复聊天时沿用的旧轮次。
     private static func codexTurnIDs(sessionID: String) -> Set<String> {
-        let sql = """
-            SELECT item.provider_turn_id
-            FROM journal_chat_state AS chat
-            JOIN journal_items AS item ON item.session_id = chat.session_id AND item.epoch = chat.epoch
-            WHERE chat.session_id IN (SELECT value FROM json_each(?1))
-              AND item.turn_marker = 1 AND item.root = 1
-              AND item.provider_turn_id IS NOT NULL AND item.provider_turn_id != ''
-            """
-        return queryTextValues(in: chatDatabase, inputIDs: [sessionID], sql: sql)
+        return groupedValues(in: chatDatabase, inputIDs: [sessionID], sql: turnSQL)[sessionID] ?? []
     }
+
+    private static let turnSQL = """
+        SELECT chat.session_id, item.provider_turn_id
+        FROM journal_chat_state AS chat
+        JOIN journal_items AS item ON item.session_id = chat.session_id AND item.epoch = chat.epoch
+        WHERE chat.session_id IN (SELECT value FROM json_each(?1))
+          AND item.turn_marker = 1 AND item.root = 1
+          AND item.provider_turn_id IS NOT NULL AND item.provider_turn_id != ''
+        """
 
     private static func loadAgents() -> [Agent] {
         guard let data = OrcaCLI.output(for: ["agent", "list"]),
@@ -219,32 +304,30 @@ enum OrcaStoreReader {
 
     // 查看会话时读最新关联。恢复过的聊天只确认当前 handle，终端只有唯一的本机链接才清除未读。
     static func codexThreadID(for target: OrcaSessionTarget) -> String? {
-        let threadIDs: Set<String>
         switch target {
         case .application:
             return nil
-        case .chat(let sessionID, _):
-            threadIDs = queryTextValues(
-                in: chatDatabase,
-                inputIDs: [sessionID],
-                sql: """
-                    SELECT lower(json_extract(record_json, '$.providerHandleChain[#-1].handle.threadId'))
-                    FROM agent_session_records
-                    WHERE session_id IN (SELECT value FROM json_each(?1))
-                      AND json_extract(record_json, '$.providerHandleChain[#-1].handle.provider') = 'codex'
-                    """
-            )
-        case .terminal(let sessionID, _, _):
-            threadIDs = queryTextValues(
-                in: terminalDatabase,
-                inputIDs: [sessionID],
-                sql: """
-                    SELECT lower(provider_session_id) FROM provider_links
-                    WHERE agent = 'codex' AND execution_host = 'local'
-                      AND orca_session_id IN (SELECT value FROM json_each(?1))
-                    """
-            )
+        case .chat(let id, _):
+            return uniqueThreadID(groupedValues(in: chatDatabase, inputIDs: [id], sql: chatSQL)[id])
+        case .terminal(let id, _, _):
+            return uniqueThreadID(groupedValues(in: terminalDatabase, inputIDs: [id], sql: terminalSQL)[id])
         }
+    }
+
+    private static let chatSQL = """
+        SELECT session_id, lower(json_extract(record_json, '$.providerHandleChain[#-1].handle.threadId'))
+        FROM agent_session_records
+        WHERE session_id IN (SELECT value FROM json_each(?1))
+          AND json_extract(record_json, '$.providerHandleChain[#-1].handle.provider') = 'codex'
+        """
+    private static let terminalSQL = """
+        SELECT orca_session_id, lower(provider_session_id) FROM provider_links
+        WHERE agent = 'codex' AND execution_host = 'local'
+          AND orca_session_id IN (SELECT value FROM json_each(?1))
+        """
+
+    private static func uniqueThreadID(_ values: Set<String>?) -> String? {
+        let threadIDs = values ?? []
         guard threadIDs.count == 1, let threadID = threadIDs.first, UUID(uuidString: threadID) != nil else {
             return nil
         }
@@ -252,39 +335,67 @@ enum OrcaStoreReader {
     }
 
     private static func queryTextValues(in url: URL, inputIDs: Set<String>, sql: String) -> Set<String> {
-        guard !inputIDs.isEmpty, let ids = try? JSONEncoder().encode(inputIDs),
-              let scope = String(data: ids, encoding: .utf8) else {
-            return []
-        }
+        return groupedValues(in: url, inputIDs: inputIDs, sql: sql)[""] ?? []
+    }
 
+    private static func groupedValues(in url: URL, inputIDs: Set<String>, sql: String) -> [String: Set<String>] {
+        guard !inputIDs.isEmpty else {
+            return [:]
+        }
+        var result: [String: Set<String>] = [:]
+        withDatabase(url) { database in
+            result = groupedValues(database, inputIDs: inputIDs, sql: sql)
+        }
+        return result
+    }
+
+    private static func withDatabase(_ url: URL, read: (OpaquePointer) -> Void) {
         // 停用的 WAL 库可能没有共享内存文件，直接读取已落盘的数据。
         let hasWAL = FileManager.default.fileExists(atPath: url.path + "-wal")
         let path = hasWAL ? url.path : url.absoluteString + "?immutable=1"
         var database: OpaquePointer?
         let result = sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
-        defer { sqlite3_close(database) }
-        guard result == SQLITE_OK else {
-            return []
+        defer {
+            sqlite3_close(database)
+        }
+        guard result == SQLITE_OK, let database else {
+            return
+        }
+        read(database)
+    }
+
+    // 双列查询按会话分组，原有单列反查统一放到空键下。
+    private static func groupedValues(_ database: OpaquePointer, inputIDs: Set<String>, sql: String) -> [String: Set<String>] {
+        guard !inputIDs.isEmpty, let ids = try? JSONEncoder().encode(inputIDs),
+              let scope = String(data: ids, encoding: .utf8) else {
+            return [:]
         }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
-            return []
+            return [:]
         }
-        defer { sqlite3_finalize(statement) }
+        defer {
+            sqlite3_finalize(statement)
+        }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         guard sqlite3_bind_text(statement, 1, scope, -1, transient) == SQLITE_OK else {
-            return []
+            return [:]
         }
 
-        var values = Set<String>()
+        let valueIndex = sqlite3_column_count(statement) - 1
+        var values: [String: Set<String>] = [:]
         var stepResult = sqlite3_step(statement)
         while stepResult == SQLITE_ROW {
-            if let value = sqlite3_column_text(statement, 0) {
-                values.insert(String(cString: value))
+            if let value = sqlite3_column_text(statement, valueIndex) {
+                var key = ""
+                if valueIndex == 1, let id = sqlite3_column_text(statement, 0) {
+                    key = String(cString: id)
+                }
+                values[key, default: []].insert(String(cString: value))
             }
             stepResult = sqlite3_step(statement)
         }
-        return stepResult == SQLITE_DONE ? values : []
+        return stepResult == SQLITE_DONE ? values : [:]
     }
 
     private struct ProfileIndex: Decodable {

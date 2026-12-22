@@ -35,6 +35,7 @@ final class StatusBarItemController: NSObject {
     private var state: NotchState
     private var animationTimer: Timer?
     private var carouselTimer: Timer?
+    private let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
     private var capsuleSettingsObserver: NSObjectProtocol?
     private var petCatalogObserver: NSObjectProtocol?
     private var displayedPose: CodexPetPose?
@@ -72,8 +73,11 @@ final class StatusBarItemController: NSObject {
         configurePillView()
         configureCapsuleSettingsObserver()
         configurePetCatalogObserver()
-        configureCarouselTimer()
         configureCompletionReadObserver()
+        memoryPressure.setEventHandler { [weak self] in
+            self?.pet.releaseCachedFrames()
+        }
+        memoryPressure.resume()
         update(state: initialState)
     }
 
@@ -81,6 +85,7 @@ final class StatusBarItemController: NSObject {
     var entryWindow: NSWindow { window }
 
     deinit {
+        memoryPressure.cancel()
         animationTimer?.invalidate()
         carouselTimer?.invalidate()
         if let capsuleSettingsObserver {
@@ -93,7 +98,12 @@ final class StatusBarItemController: NSObject {
 
     // 刷新宠物后台状态；交互动作完成后会自然恢复到这里的最新状态。
     func update(state: NotchState) {
+        // Token 变化不影响悬浮球；已读标记由独立观察者更新。
+        guard state.sessions != self.state.sessions || state.errorMessage != self.state.errorMessage else {
+            return
+        }
         self.state = state
+        configureCarouselTimer()
         refreshTaskSummary()
         normalizeCarouselIndex()
         refreshPetAnimation()
@@ -104,6 +114,7 @@ final class StatusBarItemController: NSObject {
     // 显示悬浮球入口；进入悬浮模式时强制回到默认位置。
     func showEntry(resetPosition: Bool = false) {
         isEntryVisible = true
+        configureCarouselTimer()
         if resetPosition || !hasPositionedForCurrentShow {
             positionWindowAtDefault()
             hasPositionedForCurrentShow = true
@@ -116,6 +127,7 @@ final class StatusBarItemController: NSObject {
     // 隐藏悬浮球入口，同时清理未完成的拖动状态。
     func hideEntry() {
         isEntryVisible = false
+        configureCarouselTimer()
         dragStartMouseLocation = nil
         dragStartWindowOrigin = nil
         didDrag = false
@@ -173,6 +185,7 @@ final class StatusBarItemController: NSObject {
         petCatalogObserver = NotificationCenter.default.addObserver(forName: CodexPetCatalog.changedNotification, object: petCatalog, queue: .main) { [weak self] _ in
             guard let self else { return }
             let selection = self.petCatalog.renderingSelection()
+            self.pet.releaseCachedFrames()
             self.pet = selection.pet
             self.petTheme = selection.theme
             self.displayedPose = nil
@@ -227,7 +240,14 @@ final class StatusBarItemController: NSObject {
 
     // 多个红黄灯会话时轮播 tooltip 目标，胶囊文字保持短小不挤占视觉空间。
     private func configureCarouselTimer() {
-        carouselTimer?.invalidate()
+        guard isEntryVisible, carouselSessions.count > 1 else {
+            carouselTimer?.invalidate()
+            carouselTimer = nil
+            return
+        }
+        guard carouselTimer == nil else {
+            return
+        }
         carouselTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, self.carouselSessions.count > 1 else { return }
             self.carouselIndex = (self.carouselIndex + 1) % self.carouselSessions.count
@@ -235,7 +255,7 @@ final class StatusBarItemController: NSObject {
         }
     }
 
-    // 隐藏入口时停止唯一的宠物逐帧计时器，tooltip 轮播计时器保持原生命周期。
+    // 隐藏入口时停止宠物逐帧计时器。
     private func stopPetAnimation() {
         animationTimer?.invalidate()
         animationTimer = nil

@@ -161,6 +161,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
     private var registeredHotKey: HotKey?
     private var lastHotKeyTriggerTime: TimeInterval?
     private var keepsCollapsedEntryVisible = true
+    private var activityLabels: [String] = []
     private var activeEntryAnchorFrame: CGRect?
     private weak var externalEntryWindow: NSWindow?
     private var presentationScreen: NSScreen?
@@ -250,9 +251,15 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
 
     // 外部轮询刷新只替换展示状态，不改变当前展开/收起状态。
     func update(state: NotchState) {
-        let selectedID = viewModel.isExpanded ? viewModel.selectedSession?.id : nil
-        viewModel.state = state
         keyboardDetailWindowController?.update(state: state)
+        // 相对时间独立于快照变化，只在可见面板的文案发生变化时刷新。
+        let labels = viewModel.isExpanded && viewModel.isWindowVisible ? state.listSessions.map(\.activityText) : []
+        guard viewModel.state != state || labels != activityLabels else {
+            return
+        }
+        let selectedID = viewModel.isExpanded ? viewModel.selectedSession?.id : nil
+        activityLabels = labels
+        viewModel.state = state
         if let selectedID, let index = viewModel.visibleSessions.firstIndex(where: { $0.id == selectedID }) {
             viewModel.selectedSessionIndex = index
         } else {
@@ -278,6 +285,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
         viewModel.isPresentedFromCapsule = false
         viewModel.isExpanded = false
         positionWindow(isExpanded: false)
+        viewModel.isWindowVisible = true
         window?.orderFrontRegardless()
     }
 
@@ -293,6 +301,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
         setFloatingDashboardResizable(false)
         window?.isMovableByWindowBackground = false
         viewModel.isExpanded = false
+        viewModel.isWindowVisible = false
         window?.orderOut(nil)
     }
 
@@ -389,6 +398,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
                 } else {
                     onWillReveal()
                     NSApp.activate(ignoringOtherApps: true)
+                    viewModel.isWindowVisible = true
                     window?.makeKeyAndOrderFront(nil)
                 }
             } else {
@@ -427,6 +437,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
         if viewModel.isExpanded && viewModel.isPresentedFromCapsule {
             onWillReveal()
             NSApp.activate(ignoringOtherApps: true)
+            viewModel.isWindowVisible = true
             window?.makeKeyAndOrderFront(nil)
             return
         }
@@ -436,6 +447,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
     // 隐藏已钉住的原详细窗口时保留其模型和窗口尺寸，下次快捷键原样恢复。
     private func hideDetailedEntryForKeyboard() {
         if viewModel.isPinned {
+            viewModel.isWindowVisible = false
             window?.orderOut(nil)
         } else {
             setExpanded(false)
@@ -515,6 +527,7 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
         window?.isMovableByWindowBackground = viewModel.isPresentedFromCapsule
         viewModel.isExpanded = true
         saveCompactWindowPosition()
+        viewModel.isWindowVisible = true
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -611,10 +624,12 @@ final class NotchWindowController: NSWindowController, NSWindowDelegate, NSMenuI
             centersExpandedPanel = false
             preservesFloatingDashboardPosition = false
             guard keepsCollapsedEntryVisible else {
+                viewModel.isWindowVisible = false
                 window?.orderOut(nil)
                 return
             }
             positionWindow(isExpanded: false)
+            viewModel.isWindowVisible = true
             window?.orderFrontRegardless()
         }
     }

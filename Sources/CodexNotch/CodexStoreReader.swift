@@ -28,7 +28,39 @@ private struct SessionEventSummary {
 }
 
 // 状态日志保存完整行游标，文件替换、截短或原位改写时重新恢复状态。
-private struct SessionRolloutCursor { let url: URL; let fileNumber: UInt64?; var consumedByteCount: UInt64 = 0; var pendingLineData = Data(); var discardingPartialLine = false; var summary = SessionEventSummary(); var lastKnownFileSize: UInt64 = 0; var modificationDate: Date? }
+private struct SessionRolloutCursor {
+    let url: URL
+    let fileNumber: UInt64?
+    var lines = LogPosition()
+    var summary = SessionEventSummary()
+    var lastKnownFileSize: UInt64 = 0
+    var modificationDate: Date?
+}
+
+// 未写完的行只记位置。Token 过滤保留标记长度以内的尾部，覆盖跨块匹配。
+private struct LogPosition {
+    var offset: UInt64 = 0
+    var lineStart: UInt64 = 0
+    var discardFirst = false
+    var foundMarker = false
+    var suffix = Data()
+
+    mutating func checkMarker(_ marker: Data, in part: Data) {
+        guard !foundMarker else {
+            return
+        }
+        if part.range(of: marker) != nil {
+            foundMarker = true
+            return
+        }
+        let overlap = marker.count - 1
+        if !suffix.isEmpty || part.count < overlap {
+            suffix.append(contentsOf: part.prefix(overlap))
+            foundMarker = suffix.range(of: marker) != nil
+        }
+        suffix = part.count >= overlap ? Data(part.suffix(overlap)) : Data(suffix.suffix(overlap))
+    }
+}
 
 // SQLite 候选库同时记录线程数据时间和文件时间，便于稳定选择当前活跃库。
 private struct SQLiteDatabaseCandidate {
@@ -67,8 +99,9 @@ private struct TokenCounters {
 private struct TokenRolloutCursor {
     let url: URL
     let dayStart: Date
-    var consumedByteCount: UInt64 = 0
-    var pendingLineData = Data()
+    var lines = LogPosition()
+    var fileNumber: UInt64?
+    var modificationDate: Date?
     var previousUsage = TokenCounters()
     var todayUsage = TokenCounters()
     var latestEventAt: Date?
@@ -90,6 +123,8 @@ final class CodexStoreReader {
     private var sessionRolloutCursors: [String: SessionRolloutCursor] = [:]
     private var lastSuccessfulSnapshot: CodexStoreSnapshot?
     private var selectedDatabaseURL: URL?
+    private var cachedDatabaseURLs: [URL] = []
+    private var databaseDiscoveryDate = Date.distantPast
     private var tokenRolloutCursors: [String: TokenRolloutCursor] = [:]
     private var lastCompleteTodayTokenUsage: TodayTokenUsage?
     // 每个 reader 在自己的串行队列复用日期解析器，避免恢复日志时逐行创建格式化器。
@@ -99,6 +134,25 @@ final class CodexStoreReader {
     init(codexHome: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex"), maxSessions: Int = 15) {
         self.codexHome = codexHome
         self.maxSessions = maxSessions
+    }
+
+    // 只在状态读取队列取出路径，监听器无需共享游标或数据库连接。
+    var statusWatchURLs: Set<URL> {
+        var urls = Set(sessionRolloutCursors.values.map(\.url))
+        urls.insert(codexHome)
+        urls.insert(codexHome.appendingPathComponent("session_index.jsonl"))
+        urls.insert(codexHome.appendingPathComponent(".codex-global-state.json"))
+        let global = codexHome.appendingPathComponent(".codex-global-state.sqlite")
+        for database in cachedDatabaseURLs + [global] {
+            urls.insert(database.deletingLastPathComponent())
+            urls.insert(database)
+            urls.insert(URL(fileURLWithPath: database.path + "-wal"))
+        }
+        return urls
+    }
+
+    var needsLogCatchUp: Bool {
+        sessionRolloutCursors.values.contains { $0.lines.offset < $0.lastKnownFileSize }
     }
 
     // 首次展示只读取标题等 SQLite 元数据，不触碰会话日志和 Token 统计。
@@ -205,6 +259,7 @@ final class CodexStoreReader {
             }
             collectedErrors.append(contentsOf: databaseErrors)
         }
+        cachedDatabaseURLs.removeAll()
         if databaseURLs.isEmpty {
             errors.append("SQLite 状态库不存在")
         } else {
@@ -215,10 +270,17 @@ final class CodexStoreReader {
 
     // 自动发现 Codex 可能迁移出来的 state_*.sqlite，避免路径变化后再次写死修复。
     func sqliteDatabaseURLs() -> [URL] {
-        discoverSQLiteDatabaseCandidates().sorted { lhs, rhs in
+        // 仅缓存单库路径，多库迁移期间继续按最新线程排序。
+        if cachedDatabaseURLs.count == 1, (0..<60).contains(Date().timeIntervalSince(databaseDiscoveryDate)),
+           FileManager.default.fileExists(atPath: cachedDatabaseURLs[0].path) {
+            return cachedDatabaseURLs
+        }
+        databaseDiscoveryDate = Date()
+        cachedDatabaseURLs = discoverSQLiteDatabaseCandidates().sorted { lhs, rhs in
             if lhs.latestThreadDate != rhs.latestThreadDate { return lhs.latestThreadDate > rhs.latestThreadDate }
             return lhs.fileFreshness > rhs.fileFreshness
         }.map(\.url)
+        return cachedDatabaseURLs
     }
 
     // 只扫描 ~/.codex 和一级子目录，覆盖 sqlite/ 迁移场景，同时避开 sessions 深层 jsonl。
@@ -267,15 +329,19 @@ final class CodexStoreReader {
         defer { sqlite3_close(database) }
         let columns = threadColumns(database: database)
         guard columns.contains("id") else { return nil }
-        let updatedExpr = latestThreadUpdatedExpression(columns: columns)
+        // 分别利用时间索引和 NULL 范围，保留旧库的时间单位判定。
+        if columns.contains("updated_at_ms"), columns.contains("updated_at") {
+            let sql = """
+                SELECT MAX(value) FROM (
+                    SELECT MAX(updated_at_ms) AS value FROM threads
+                    UNION ALL
+                    SELECT MAX(updated_at) FROM threads WHERE updated_at_ms IS NULL
+                )
+                """
+            return latestThreadDate(database: database, sql: sql)
+        }
+        let updatedExpr = columns.contains("updated_at_ms") ? "updated_at_ms" : nullableColumn("updated_at", columns: columns)
         return latestThreadDate(database: database, sql: "SELECT MAX(\(updatedExpr)) FROM threads")
-    }
-
-    // 迁移库可能有 updated_at_ms 但部分值为空，排序时回退 updated_at。
-    private func latestThreadUpdatedExpression(columns: Set<String>) -> String {
-        if columns.contains("updated_at_ms") && columns.contains("updated_at") { return "COALESCE(updated_at_ms, updated_at)" }
-        if columns.contains("updated_at_ms") { return "updated_at_ms" }
-        return nullableColumn("updated_at", columns: columns)
     }
 
     // MAX(updated_at*) 可能是秒或毫秒，复用现有阈值规则转换成 Date。
@@ -332,7 +398,23 @@ final class CodexStoreReader {
         if columns.contains("thread_source") { sessionFilters.append("COALESCE(thread_source, '') != 'subagent'") }
         if columns.contains("source") { sessionFilters.append("COALESCE(source, '') NOT LIKE '%subagent%'") }
         let sessionFilter = sessionFilters.isEmpty ? "" : "WHERE \(sessionFilters.joined(separator: " AND "))"
-        let sql = "SELECT id, \(nameExpr), \(titleExpr), \(cwdExpr), \(createdExpr), \(updatedExpr), \(rolloutPathExpr), \(attachedThreadParentIDExpr), \(attachedMainThreadIDExpr) FROM threads AS session \(sessionFilter) ORDER BY \(updatedExpr) DESC, id DESC LIMIT ?"
+        // 毫秒记录走现有排序索引，旧记录单独补齐，合并后再取最近的会话。
+        let fields = "id, \(nameExpr), \(titleExpr), \(cwdExpr), \(createdExpr)"
+        let details = "\(rolloutPathExpr), \(attachedThreadParentIDExpr), \(attachedMainThreadIDExpr)"
+        let sql: String
+        if columns.contains("updated_at_ms"), columns.contains("updated_at") {
+            let filters = sessionFilters.map { " AND " + $0 }.joined()
+            sql = """
+                SELECT \(fields), updated_at_ms AS activity, \(details)
+                FROM threads AS session WHERE updated_at_ms IS NOT NULL\(filters)
+                UNION ALL
+                SELECT \(fields), updated_at * 1000 AS activity, \(details)
+                FROM threads AS session WHERE updated_at_ms IS NULL\(filters)
+                ORDER BY activity DESC, id DESC LIMIT ?
+                """
+        } else {
+            sql = "SELECT \(fields), \(updatedExpr), \(details) FROM threads AS session \(sessionFilter) ORDER BY \(updatedExpr) DESC, id DESC LIMIT ?"
+        }
 
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
@@ -397,6 +479,7 @@ final class CodexStoreReader {
         // Token 队列独立发现数据库，不读取任务状态日志，也不共享状态 reader 的可变缓存。
         selectedDatabaseURL = sqliteDatabaseURLs().first
         guard let databaseURL = selectedDatabaseURL, let candidates = todayTokenRolloutCandidates(databaseURL: databaseURL, dayStart: dayStart, now: now) else {
+            cachedDatabaseURLs.removeAll()
             return fallbackTodayTokenUsage(dayStart: dayStart, message: "Token 统计暂不可用")
         }
         var aggregate = TokenCounters()
@@ -446,7 +529,15 @@ final class CodexStoreReader {
         defer { sqlite3_close(database) }
         let columns = threadColumns(database: database)
         guard columns.contains("id"), columns.contains("rollout_path"), let updatedFilter = tokenTimestampFilter(baseName: "updated_at", columns: columns, date: dayStart), let createdFilter = tokenTimestampFilter(baseName: "created_at", columns: columns, date: now) else { return nil }
-        let sql = "SELECT id, rollout_path FROM threads WHERE \(updatedFilter.expression) >= ? AND \(createdFilter.expression) <= ? ORDER BY id"
+        // 让当天活跃线程使用时间范围索引，两个分支共享同一天的起点。
+        let updatedCondition: String
+        if columns.contains("updated_at_ms"), columns.contains("updated_at") {
+            updatedCondition = "(updated_at_ms >= ?1 OR (updated_at_ms IS NULL AND updated_at * 1000 >= ?1))"
+        } else {
+            updatedCondition = "\(updatedFilter.expression) >= ?1"
+        }
+        // 聚合与行序无关，避免按主键排序导致 SQLite 放弃时间范围索引。
+        let sql = "SELECT id, rollout_path FROM threads WHERE \(updatedCondition) AND \(createdFilter.expression) <= ?2"
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
@@ -487,12 +578,19 @@ final class CodexStoreReader {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path), let number = attributes[.size] as? NSNumber else { return nil }
         let fileSize = number.uint64Value
         var cursor = tokenRolloutCursors[threadID] ?? TokenRolloutCursor(url: url, dayStart: dayStart)
-        let requiresReset = cursor.url != url || cursor.dayStart != dayStart || fileSize < cursor.consumedByteCount
+        let fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        let modified = attributes[.modificationDate] as? Date
+        let requiresReset = cursor.url != url || cursor.dayStart != dayStart || fileSize < cursor.lines.offset ||
+            cursor.fileNumber != fileNumber || (fileSize == cursor.lastKnownFileSize && modified != cursor.modificationDate)
         if requiresReset || (!cursor.isValid && fileSize != cursor.lastKnownFileSize) {
             cursor = TokenRolloutCursor(url: url, dayStart: dayStart)
         }
-        guard cursor.isValid else { return cursor }
-        guard fileSize > cursor.consumedByteCount else {
+        cursor.fileNumber = fileNumber
+        cursor.modificationDate = modified
+        guard cursor.isValid else {
+            return cursor
+        }
+        guard fileSize > cursor.lines.offset else {
             cursor.lastKnownFileSize = fileSize
             tokenRolloutCursors[threadID] = cursor
             return cursor
@@ -507,35 +605,85 @@ final class CodexStoreReader {
         return cursor
     }
 
-    // 固定块读取新增日志并保留最后半行，避免完整日志和正在写入的 JSON 行进入内存。
-    private func appendTokenEvents(from url: URL, fileSize: UInt64, cursor: inout TokenRolloutCursor) throws {
+    // 普通行直接使用块内切片，跨块时只回读已换行且通过过滤的记录。
+    private func readLines(url: URL, through end: UInt64, position: inout LogPosition, marker: Data? = nil, consume: (Data) throws -> Void) throws {
+        guard position.offset < end else {
+            return
+        }
         let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        try handle.seek(toOffset: cursor.consumedByteCount)
-        while cursor.consumedByteCount < fileSize {
-            let remaining = fileSize - cursor.consumedByteCount
-            let readCount = min(64 * 1024, Int(remaining))
-            guard let chunk = try handle.read(upToCount: readCount), !chunk.isEmpty else { break }
-            cursor.consumedByteCount += UInt64(chunk.count)
-            cursor.pendingLineData.append(chunk)
-            try consumeCompleteTokenLines(cursor: &cursor)
+        defer {
+            try? handle.close()
+        }
+        try handle.seek(toOffset: position.offset)
+        while position.offset < end {
+            // FileHandle 和标记搜索的临时对象按块释放，避免首次统计时堆积整天的日志。
+            try autoreleasepool {
+                let count = Int(min(end - position.offset, 64 * 1024))
+                guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                let base = position.offset
+                position.offset += UInt64(chunk.count)
+                var start = chunk.startIndex
+                while start < chunk.endIndex {
+                    let stop = chunk[start...].firstIndex(of: 0x0A) ?? chunk.endIndex
+                    let part = chunk[start..<stop]
+                    if let marker {
+                        if stop == chunk.endIndex || position.lineStart < base {
+                            position.checkMarker(marker, in: part)
+                        } else {
+                            position.foundMarker = part.range(of: marker) != nil
+                        }
+                    }
+                    guard stop < chunk.endIndex else {
+                        break
+                    }
+                    let newline = base + UInt64(stop - chunk.startIndex)
+                    if !position.discardFirst && (marker == nil || position.foundMarker) {
+                        try autoreleasepool {
+                            if position.lineStart < base {
+                                let length = Int(newline - position.lineStart)
+                                try handle.seek(toOffset: position.lineStart)
+                                guard let line = try handle.read(upToCount: length), line.count == length else {
+                                    throw CocoaError(.fileReadUnknown)
+                                }
+                                try handle.seek(toOffset: position.offset)
+                                try consume(line)
+                            } else {
+                                try consume(part)
+                            }
+                        }
+                    }
+                    position.lineStart = newline + 1
+                    position.discardFirst = false
+                    position.foundMarker = false
+                    position.suffix = Data()
+                    start = stop + 1
+                }
+            }
         }
     }
 
-    // 只有完整换行记录才参与 JSON 校验，文件尾部半行留待下一次刷新继续拼接。
-    private func consumeCompleteTokenLines(cursor: inout TokenRolloutCursor) throws {
-        while let newlineIndex = cursor.pendingLineData.firstIndex(of: 0x0A) {
-            let line = Data(cursor.pendingLineData[..<newlineIndex])
-            let nextIndex = cursor.pendingLineData.index(after: newlineIndex)
-            cursor.pendingLineData.removeSubrange(cursor.pendingLineData.startIndex..<nextIndex)
-            guard line.range(of: Data("\"token_count\"".utf8)) != nil else { continue }
-            guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any], let payload = object["payload"] as? [String: Any], object["type"] as? String == "event_msg", payload["type"] as? String == "token_count" else { continue }
-            guard let eventAt = isoDate(object["timestamp"] as? String ?? ""), let usage = tokenCounters(from: payload), let delta = usage.delta(from: cursor.previousUsage) else { throw CocoaError(.fileReadCorruptFile) }
+    // 只有完整的 token_count 记录才需要构造 JSON 对象。
+    private func appendTokenEvents(from url: URL, fileSize: UInt64, cursor: inout TokenRolloutCursor) throws {
+        var position = cursor.lines
+        try readLines(url: url, through: fileSize, position: &position, marker: Data("\"token_count\"".utf8)) { line in
+            guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any], let payload = object["payload"] as? [String: Any], object["type"] as? String == "event_msg", payload["type"] as? String == "token_count" else {
+                return
+            }
+            guard let eventAt = isoDate(object["timestamp"] as? String ?? ""), let usage = tokenCounters(from: payload), let delta = usage.delta(from: cursor.previousUsage) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             cursor.previousUsage = usage
-            guard eventAt >= cursor.dayStart else { continue }
-            guard cursor.todayUsage.add(delta) else { throw CocoaError(.fileReadTooLarge) }
+            guard eventAt >= cursor.dayStart else {
+                return
+            }
+            guard cursor.todayUsage.add(delta) else {
+                throw CocoaError(.fileReadTooLarge)
+            }
             cursor.latestEventAt = eventAt
         }
+        cursor.lines = position
     }
 
     // token_count 必须满足服务端累计字段关系，异常字段整条 rollout 直接失效。
@@ -574,18 +722,65 @@ final class CodexStoreReader {
     }
 
     // 文件未变时复用状态，增长时增量读取；临时失败保留可信状态，换文件则重新建立状态。
-    private func sessionTailSummary(threadID: String, rolloutPath: String?, errors: inout [String]) -> SessionEventSummary { let cached = sessionRolloutCursors[threadID]; guard let url = sessionFileURL(threadID: threadID, rolloutPath: rolloutPath), let attributes = try? FileManager.default.attributesOfItem(atPath: url.path), let size = (attributes[.size] as? NSNumber)?.uint64Value else { return cached?.summary ?? SessionEventSummary() }; let fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value; let modifiedAt = attributes[.modificationDate] as? Date; let requiresReset = cached == nil || cached?.url != url || cached?.fileNumber != fileNumber || size < (cached?.consumedByteCount ?? 0) || (size == cached?.lastKnownFileSize && modifiedAt != cached?.modificationDate); do { var cursor: SessionRolloutCursor; if requiresReset { cursor = try initialSessionCursor(url: url, fileNumber: fileNumber, fileSize: size, errors: &errors) } else { cursor = cached!; try appendSessionEvents(fileSize: size, cursor: &cursor, errors: &errors) }; cursor.lastKnownFileSize = size; cursor.modificationDate = modifiedAt; sessionRolloutCursors[threadID] = cursor; var summary = cursor.summary; if cursor.consumedByteCount < size { summary.lifecycle = .unknown; summary.completionEventAt = nil }; return summary } catch { errors.append("会话状态读取失败，将在下一轮重试"); return requiresReset ? SessionEventSummary() : (cached?.summary ?? SessionEventSummary()) } }
+    private func sessionTailSummary(threadID: String, rolloutPath: String?, errors: inout [String]) -> SessionEventSummary {
+        let cached = sessionRolloutCursors[threadID]
+        guard let url = sessionFileURL(threadID: threadID, rolloutPath: rolloutPath),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attributes[.size] as? NSNumber)?.uint64Value else {
+            return cached?.summary ?? SessionEventSummary()
+        }
+        let fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        let modifiedAt = attributes[.modificationDate] as? Date
+        let requiresReset = cached?.url != url || cached?.fileNumber != fileNumber || size < (cached?.lines.offset ?? 0) ||
+            (size == cached?.lastKnownFileSize && modifiedAt != cached?.modificationDate)
+        do {
+            var cursor: SessionRolloutCursor
+            if let cached, !requiresReset {
+                cursor = cached
+                try appendSessionEvents(fileSize: size, cursor: &cursor, errors: &errors)
+            } else {
+                cursor = try initialSessionCursor(url: url, fileNumber: fileNumber, fileSize: size, errors: &errors)
+            }
+            cursor.lastKnownFileSize = size
+            cursor.modificationDate = modifiedAt
+            sessionRolloutCursors[threadID] = cursor
+            var summary = cursor.summary
+            if cursor.lines.offset < size {
+                summary.lifecycle = .unknown
+                summary.completionEventAt = nil
+            }
+            return summary
+        } catch {
+            errors.append("会话状态读取失败，将在下一轮重试")
+            return requiresReset ? SessionEventSummary() : (cached?.summary ?? SessionEventSummary())
+        }
+    }
 
     // 首次从末尾逐次扩大窗口恢复生命周期，只解析完整行；达到 8 MiB 预算仍不确定时保持未知。
-    private func initialSessionCursor(url: URL, fileNumber: UInt64?, fileSize: UInt64, errors: inout [String]) throws -> SessionRolloutCursor { let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }; var readSize = min(fileSize, UInt64(256 * 1024)); while true { var cursor = SessionRolloutCursor(url: url, fileNumber: fileNumber); let offset = fileSize - readSize; try handle.seek(toOffset: offset); let data = try handle.read(upToCount: Int(readSize)) ?? Data(); guard UInt64(data.count) == readSize else { throw CocoaError(.fileReadUnknown) }; cursor.consumedByteCount = fileSize; let parts = data.split(separator: 0x0A, omittingEmptySubsequences: false); cursor.discardingPartialLine = offset > 0 && parts.count == 1; cursor.pendingLineData = cursor.discardingPartialLine ? Data() : Data(parts.last ?? Data()); for line in parts.dropFirst(offset > 0 ? 1 : 0).dropLast() { consumeSessionLine(Data(line), summary: &cursor.summary, errors: &errors) }; if cursor.summary.hasLifecycleEvent || offset == 0 || readSize >= 8 * 1024 * 1024 { return cursor }; readSize = min(fileSize, min(readSize * 2, UInt64(8 * 1024 * 1024))) } }
+    private func initialSessionCursor(url: URL, fileNumber: UInt64?, fileSize: UInt64, errors: inout [String]) throws -> SessionRolloutCursor {
+        var readSize = min(fileSize, UInt64(256 * 1024))
+        while true {
+            var cursor = SessionRolloutCursor(url: url, fileNumber: fileNumber)
+            let offset = fileSize - readSize
+            cursor.lines = LogPosition(offset: offset, lineStart: offset, discardFirst: offset > 0)
+            try appendSessionEvents(fileSize: fileSize, cursor: &cursor, errors: &errors)
+            if cursor.summary.hasLifecycleEvent || offset == 0 || readSize >= 8 * 1024 * 1024 {
+                return cursor
+            }
+            readSize = min(fileSize, readSize * 2)
+        }
+    }
 
-    // 每轮最多处理 8 MiB 新增字节，尾部半行留待后续拼接，避免大日志一次占满刷新队列。
-    private func appendSessionEvents(fileSize: UInt64, cursor: inout SessionRolloutCursor, errors: inout [String]) throws { guard fileSize > cursor.consumedByteCount else { return }; let handle = try FileHandle(forReadingFrom: cursor.url); defer { try? handle.close() }; try handle.seek(toOffset: cursor.consumedByteCount); let target = cursor.consumedByteCount + min(fileSize - cursor.consumedByteCount, UInt64(8 * 1024 * 1024)); while cursor.consumedByteCount < target { let count = Int(min(target - cursor.consumedByteCount, UInt64(64 * 1024))); guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { throw CocoaError(.fileReadUnknown) }; cursor.consumedByteCount += UInt64(chunk.count); cursor.pendingLineData.append(chunk); consumeSessionLines(cursor: &cursor, errors: &errors) } }
+    // 每轮最多扫描 8 MiB，未完成行从上次的位置继续。
+    private func appendSessionEvents(fileSize: UInt64, cursor: inout SessionRolloutCursor, errors: inout [String]) throws {
+        let target = min(fileSize, cursor.lines.offset + 8 * 1024 * 1024)
+        var position = cursor.lines
+        try readLines(url: cursor.url, through: target, position: &position) { line in
+            consumeSessionLine(line, summary: &cursor.summary, errors: &errors)
+        }
+        cursor.lines = position
+    }
 
-    // 仅消费换行结束的完整记录；初始化窗口从巨大行中间开始时，先丢弃该行剩余片段。
-    private func consumeSessionLines(cursor: inout SessionRolloutCursor, errors: inout [String]) { while let newline = cursor.pendingLineData.firstIndex(of: 0x0A) { let line = Data(cursor.pendingLineData[..<newline]); cursor.pendingLineData.removeSubrange(cursor.pendingLineData.startIndex...newline); if cursor.discardingPartialLine { cursor.discardingPartialLine = false; continue }; consumeSessionLine(line, summary: &cursor.summary, errors: &errors) }; if cursor.discardingPartialLine { cursor.pendingLineData.removeAll(keepingCapacity: false) } }
-
-    // 解析失败不会生成完成信号；仅提示日志读取不完整，不展示任何原始内容。
     private func consumeSessionLine(_ line: Data, summary: inout SessionEventSummary, errors: inout [String]) { guard !line.isEmpty else { return }; guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { let message = "会话日志包含无法解析的完整记录"; if !errors.contains(message) { errors.append(message) }; return }; applySessionEvent(object, summary: &summary) }
 
     // 每轮开始清除上一轮的完成时间、失败和输入等待，防止旧事件残留影响新任务。

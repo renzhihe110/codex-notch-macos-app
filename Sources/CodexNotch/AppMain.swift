@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 
 // 提供 SwiftUI 应用入口，实际窗口由 AppKit delegate 创建。
@@ -22,7 +23,7 @@ struct CodexNotchApp: App {
     }
 }
 
-// 启动时创建刘海窗口，并每 1 秒从 Codex 本地状态刷新一次。
+// 启动时创建刘海窗口，活动时每秒刷新，空闲时由文件变化和兜底计时器驱动。
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let reader = CodexStoreReader()
     // 状态日志由独立队列读取，避免 Token 全量统计延迟任务状态更新。
@@ -31,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let tokenReader = CodexStoreReader()
     private let tokenRefreshQueue = DispatchQueue(label: "local.codex.notch.tokens", qos: .utility)
     private let orcaRefreshQueue = DispatchQueue(label: "local.codex.notch.orca", qos: .utility)
+    private let orcaTurnCache = OrcaStoreReader.TurnCache()
     private let codexUnreadSynchronizer = CodexUnreadSynchronizer()
     private let jumpRouter = JumpRouter()
     // 防止连续点击在 Codex 激活期间重复发送快捷键。
@@ -52,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     })
     private lazy var settingsWindowController = SettingsWindowController(settings: hotKeySettings, capsuleSettings: capsuleSettings, completionPopupSettings: completionPopupSettings, petCatalog: petCatalog)
     private var refreshTimer: Timer?
+    private var statusSources: [URL: DispatchSourceFileSystemObject] = [:]
+    private var lastRefresh = Date.distantPast
+    private var isSleeping = false
     private var isRefreshInFlight = false
     // 忙碌期间最多合并一次状态刷新；统计结果和窗口组合仅在主线程更新。
     private var needsStatusRefresh = false
@@ -108,13 +113,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petVisibilityObserver = capsuleSettings.$isPetVisible.dropFirst().sink { [weak self] isVisible in
             self?.switchDisplayMode(to: isVisible ? .capsule : .hidden)
         }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        startRefreshing()
+    }
+
+    private func startRefreshing() {
         refreshStatus()
-        // 状态每秒刷新，Token 和 Orca 列表每五秒在各自队列刷新。
         refreshTokenUsage()
         refreshOrcaTasks()
-        let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshStatus() }
-        refreshTimer = statusTimer
-        RunLoop.main.add(statusTimer, forMode: .common)
         let backgroundTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             self?.refreshTokenUsage()
             self?.refreshOrcaTasks()
@@ -124,8 +132,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        stopRefreshing()
+    }
+
+    @objc private func willSleep(_ notification: Notification) {
+        stopRefreshing()
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        guard isSleeping else {
+            return
+        }
+        isSleeping = false
+        startRefreshing()
+    }
+
+    private func stopRefreshing() {
+        isSleeping = true
         refreshTimer?.invalidate()
         backgroundRefreshTimer?.invalidate()
+        for source in statusSources.values {
+            source.cancel()
+        }
+        statusSources.removeAll()
+    }
+
+    // 高频写入只提前一次刷新，事件不会一直推迟截止时间。
+    private func scheduleStatus(after interval: TimeInterval) {
+        let deadline = lastRefresh.addingTimeInterval(interval)
+        if let timer = refreshTimer, timer.isValid, timer.fireDate <= deadline {
+            return
+        }
+        refreshTimer?.invalidate()
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            self?.refreshStatus()
+        }
+        refreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // 监听 WAL、会话日志和父目录。文件轮换时释放旧描述符，下轮绑定新文件。
+    private func updateStatusSources(_ urls: Set<URL>) {
+        for url in Set(statusSources.keys).subtracting(urls) {
+            statusSources.removeValue(forKey: url)?.cancel()
+        }
+        for url in urls where statusSources[url] == nil {
+            let descriptor = open(url.path, O_EVTONLY | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                continue
+            }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: .main)
+            source.setCancelHandler {
+                close(descriptor)
+            }
+            source.setEventHandler { [weak self] in
+                guard let self, let current = self.statusSources[url], !self.isSleeping else {
+                    return
+                }
+                let events: DispatchSource.FileSystemEvent = current.data
+                if !events.intersection([.rename, .delete, .revoke]).isEmpty {
+                    self.statusSources.removeValue(forKey: url)?.cancel()
+                }
+                if self.isRefreshInFlight {
+                    self.needsStatusRefresh = true
+                } else {
+                    self.scheduleStatus(after: 1)
+                }
+            }
+            statusSources[url] = source
+            source.resume()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -141,11 +218,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    // 状态读取忙碌时只记一次待刷新，完成后立即补读；整个过程不等待 Token 统计。
-    private func refreshStatus() { guard !isRefreshInFlight else { needsStatusRefresh = true; return }; isRefreshInFlight = true; needsStatusRefresh = false; let shouldLoadTitlePreview = !hasLoadedInitialSnapshot; refreshQueue.async { [weak self] in guard let self else { return }; if shouldLoadTitlePreview { let titleSnapshot = self.reader.loadTitleSnapshot(); DispatchQueue.main.async { [weak self] in self?.applyTitlePreview(snapshot: titleSnapshot) } }; let snapshot = self.reader.loadSnapshot(); let unreadIDs = self.officialUnreadReader.loadUnreadSessionIDs(); DispatchQueue.main.async { [weak self] in guard let self else { return }; self.isRefreshInFlight = false; self.hasLoadedInitialSnapshot = true; self.apply(snapshot: snapshot, officialUnreadSessionIDs: unreadIDs); if self.needsStatusRefresh { self.refreshStatus() } } } }
+    // 状态读取忙碌时合并变更，按一秒间隔补读，不等待 Token 统计。
+    private func refreshStatus() {
+        guard !isSleeping else {
+            return
+        }
+        refreshTimer?.invalidate()
+        guard !isRefreshInFlight else {
+            needsStatusRefresh = true
+            return
+        }
+        lastRefresh = Date()
+        isRefreshInFlight = true
+        needsStatusRefresh = false
+        let shouldLoadTitlePreview = !hasLoadedInitialSnapshot
+        refreshQueue.async { [weak self] in
+            guard let self else {
+                return
+            }
+            if shouldLoadTitlePreview {
+                let titleSnapshot = self.reader.loadTitleSnapshot()
+                DispatchQueue.main.async { [weak self] in
+                    self?.applyTitlePreview(snapshot: titleSnapshot)
+                }
+            }
+            let snapshot = self.reader.loadSnapshot()
+            let unreadIDs = self.officialUnreadReader.loadUnreadSessionIDs()
+            let urls = self.reader.statusWatchURLs
+            let active = self.reader.needsLogCatchUp || !snapshot.errors.isEmpty || snapshot.sessions.contains { $0.lifecycle == .running }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.isRefreshInFlight = false
+                guard !self.isSleeping else {
+                    return
+                }
+                self.hasLoadedInitialSnapshot = true
+                self.updateStatusSources(urls)
+                self.apply(snapshot: snapshot, officialUnreadSessionIDs: unreadIDs)
+                self.scheduleStatus(after: active || self.needsStatusRefresh ? 1 : 5)
+            }
+        }
+    }
 
-    // Token 使用独立队列和低频刷新，完成后只更新展示，不重复触发任务提醒。
-    private func refreshTokenUsage() { guard !isTokenRefreshInFlight else { return }; isTokenRefreshInFlight = true; tokenRefreshQueue.async { [weak self] in guard let self else { return }; let usage = self.tokenReader.loadTodayTokenUsage(); DispatchQueue.main.async { [weak self] in guard let self else { return }; self.isTokenRefreshInFlight = false; if usage.dayStart == Calendar.current.startOfDay(for: Date()) { self.todayTokenUsage = usage }; if let snapshot = self.latestSnapshot { _ = self.publish(snapshot: snapshot) } } } }
+    // 统计未变化时不重复映射整个任务列表。
+    private func refreshTokenUsage() {
+        guard !isTokenRefreshInFlight else {
+            return
+        }
+        isTokenRefreshInFlight = true
+        tokenRefreshQueue.async { [weak self] in
+            guard let self else {
+                return
+            }
+            let usage = self.tokenReader.loadTodayTokenUsage()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.isTokenRefreshInFlight = false
+                guard usage.dayStart == Calendar.current.startOfDay(for: Date()), usage != self.todayTokenUsage else {
+                    return
+                }
+                self.todayTokenUsage = usage
+                if let snapshot = self.latestSnapshot {
+                    _ = self.publish(snapshot: snapshot)
+                }
+            }
+        }
+    }
 
     // Orca 列表与已读同步使用独立队列，避免影响 Codex 状态和提醒。
     private func refreshOrcaTasks() {
@@ -154,7 +296,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         isOrcaRefreshInFlight = true
         orcaRefreshQueue.async { [weak self] in
-            let tasks = OrcaStoreReader.loadSnapshot()
+            guard let cache = self?.orcaTurnCache else {
+                return
+            }
+            let tasks = OrcaStoreReader.loadSnapshot(turnCache: cache)
             DispatchQueue.main.async { [weak self] in
                 guard let self else {
                     return
